@@ -1,0 +1,15 @@
+# cairn rule checks: the tools that enforce the knowledge repo's tool-checkable rules, on the lines a PR changes.
+# Report-only for the first week (mode: report never fails a PR); see cairn's rule-checks.md.
+name: cairn
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    uses: fikrimohammad/cairn/.github/workflows/rule-checks.yml@ad920bffeb891f8c6120f767984f0415fe3fb4bf
+    with:
+      cairn-ref: ad920bffeb891f8c6120f767984f0415fe3fb4bf
