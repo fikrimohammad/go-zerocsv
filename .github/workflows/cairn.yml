@@ -10,6 +10,6 @@ permissions:
 
 jobs:
   checks:
-    uses: fikrimohammad/cairn/.github/workflows/rule-checks.yml@ee339d72fed4fdbcc180133abe7b942682b7ac81
+    uses: fikrimohammad/cairn/.github/workflows/rule-checks.yml@ad920bffeb891f8c6120f767984f0415fe3fb4bf
     with:
-      cairn-ref: ee339d72fed4fdbcc180133abe7b942682b7ac81
+      cairn-ref: ad920bffeb891f8c6120f767984f0415fe3fb4bf
