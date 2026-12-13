@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func readAllZerocsv(t *testing.T, input string, opts ...Option) ([][]string, error) {
@@ -1046,4 +1047,121 @@ func TestReaderUTF8AndEmojiContent(t *testing.T) {
 	if id != 4 || name != "David" || text != "Multi-line\n🌟 Sparkle" || emoji != "✨" {
 		t.Fatalf("row 4: got (%d, %q, %q, %q)", id, name, text, emoji)
 	}
+}
+
+func readAllStdlibComment(input string, comment rune) ([][]string, error) {
+	r := csv.NewReader(strings.NewReader(input))
+	r.FieldsPerRecord = -1
+	r.Comment = comment
+	var rows [][]string
+	for {
+		rec, err := r.Read()
+		if err == io.EOF {
+			return rows, nil
+		}
+		if err != nil {
+			return rows, err
+		}
+		rows = append(rows, rec)
+	}
+}
+
+// readAllOneByte reads input one byte at a time so comment detection and
+// skipping are exercised across buffer refills.
+func readAllOneByte(input string, opts ...Option) ([][]string, error) {
+	r := NewReader(&oneByteReader{data: []byte(input)}, opts...)
+	var rows [][]string
+	for {
+		rec, err := r.Read()
+		if err == io.EOF {
+			return rows, nil
+		}
+		if err != nil {
+			return rows, err
+		}
+		rows = append(rows, rec.Strings())
+	}
+}
+
+func TestReadComment(t *testing.T) {
+	inputs := []struct {
+		input   string
+		comment rune
+	}{
+		{"# header comment\na,b\n#mid\nc,d\n# trailing", '#'},
+		{"a,b\r\n# crlf comment\r\nc,d\r\n", '#'},
+		{" # not a comment,x\n", '#'},
+		{"a,# not a comment\n", '#'},
+		{"\"multi\n# inside quotes\",x\n", '#'},
+		{"#\n#\n\n#only comments\n", '#'},
+		{"# \"unbalanced quote\na,b\n", '#'},
+		{"§ comment\nkey,value\n§\n", '§'},
+		{"🙂 emoji comment\n🙃,x\n", '🙂'},
+	}
+	for _, tc := range inputs {
+		want, wantErr := readAllStdlibComment(tc.input, tc.comment)
+		if wantErr != nil {
+			t.Fatalf("stdlib errored on %q: %v", tc.input, wantErr)
+		}
+		got, err := readAllZerocsv(t, tc.input, WithComment(tc.comment), WithFieldsPerRecord(-1))
+		if err != nil || !reflect.DeepEqual(got, want) {
+			t.Fatalf("input=%q: got %q (err %v), want %q", tc.input, got, err, want)
+		}
+		got, err = readAllOneByte(tc.input, WithComment(tc.comment), WithFieldsPerRecord(-1))
+		if err != nil || !reflect.DeepEqual(got, want) {
+			t.Fatalf("one-byte input=%q: got %q (err %v), want %q", tc.input, got, err, want)
+		}
+	}
+}
+
+func TestReadCommentIsFirstAndFieldCount(t *testing.T) {
+	r := NewReader(strings.NewReader("# x\na,b\n# y,z,w\nc,d\n"), WithComment('#'))
+	rec, err := r.Read()
+	if err != nil || !rec.IsFirst() {
+		t.Fatalf("first Read: err=%v IsFirst=%v, want nil, true", err, rec.IsFirst())
+	}
+	if _, err := r.Read(); err != nil {
+		t.Fatalf("second Read: %v (comment line must not count toward fields)", err)
+	}
+}
+
+func TestReadCommentLongLineDoesNotGrowBuffer(t *testing.T) {
+	input := "#" + strings.Repeat("x", 1<<16) + "\na,b\n"
+	r := NewReader(&chunkedReader{data: []byte(input), step: 64}, WithComment('#'), WithMaxBufferSize(128))
+	rec, err := r.Read()
+	if err != nil {
+		t.Fatalf("Read: %v", err)
+	}
+	if got, want := rec.Strings(), []string{"a", "b"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+}
+
+func TestReaderInvalidComment(t *testing.T) {
+	for _, c := range []rune{'\r', '\n', ',', utf8.RuneError, -1, 0x110000} {
+		r := NewReader(strings.NewReader("a,b\n"), WithComment(c))
+		if err := r.Error(); !errors.Is(err, ErrInvalidComment) {
+			t.Fatalf("Error() = %v for comment %q, want ErrInvalidComment", err, c)
+		}
+	}
+	r := NewReader(strings.NewReader("a;b\n"), WithDelimiter(';'), WithComment(','))
+	if err := r.Error(); err != nil {
+		t.Fatalf("Error() = %v, want nil for ',' comment with ';' delimiter", err)
+	}
+}
+
+func FuzzReaderConformanceComment(f *testing.F) {
+	for _, s := range []string{"#c\na,b\n", "a\n#\"x\nb", "\"a\n#b\"\n", "#\r\n#", " #a\n"} {
+		f.Add([]byte(s))
+	}
+	f.Fuzz(func(t *testing.T, data []byte) {
+		wantRows, wantErr := readAllStdlibComment(string(data), '#')
+		gotRows, gotErr := readAllZerocsv(t, string(data), WithComment('#'), WithFieldsPerRecord(-1))
+		if (wantErr != nil) != (gotErr != nil) {
+			t.Fatalf("error mismatch: input=%q std=%v got=%v", data, wantErr, gotErr)
+		}
+		if wantErr == nil && !reflect.DeepEqual(wantRows, gotRows) {
+			t.Fatalf("mismatch: input=%q\n std=%q\n got=%q", data, wantRows, gotRows)
+		}
+	})
 }

@@ -133,6 +133,9 @@ w := zerocsv.NewWriter(&buf, zerocsv.WithCRLF())
 // Tolerate malformed quoting instead of returning a parse error.
 r := zerocsv.NewReader(f, zerocsv.WithLazyQuotes())
 
+// Skip lines starting with '#' (like encoding/csv's Comment):
+r := zerocsv.NewReader(f, zerocsv.WithComment('#'))
+
 // Enforce 3 fields per record, or disable the auto-detected check:
 r := zerocsv.NewReader(f, zerocsv.WithFieldsPerRecord(3))
 r := zerocsv.NewReader(f, zerocsv.WithFieldsPerRecord(-1)) // variable widths
@@ -353,8 +356,8 @@ go-zerocsv intentionally makes trade-offs to achieve zero allocations:
   need records that safely own their storage.
 - **Single-byte delimiters**: The delimiter is a single byte (e.g. `,`, `\t`, `|`);
   multi-rune delimiters are not supported.
-- **No comments or whitespace trimming**: Comment lines (`#`) are not recognized, and
-  leading whitespace is not automatically stripped.
+- **No whitespace trimming**: Leading whitespace is not automatically stripped.
+  Comment lines are skipped only when enabled with `WithComment`.
 - **Non-resumable parse errors**: Once a fatal parse error occurs, `Read` and `ReadAll`
   continue returning it. (Field-count mismatches are non-fatal, matching `encoding/csv`).
 

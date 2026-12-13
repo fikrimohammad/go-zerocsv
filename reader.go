@@ -1,8 +1,10 @@
 package zerocsv
 
 import (
+	"bytes"
 	"errors"
 	"io"
+	"unicode/utf8"
 )
 
 // Reader reads CSV records with zero allocations per record.
@@ -20,6 +22,9 @@ type Reader struct {
 	maxBuf          int // buffer size cap; see WithMaxBufferSize
 	bufSize         int // initial buffer size; see WithBufferSize
 	recordsRead     int // records returned so far; backs IsFirst
+
+	comment   []byte // UTF-8 encoded comment rune, nil if disabled; see WithComment
+	inComment bool   // skipping the rest of a comment line
 
 	buf   []byte // reusable input buffer
 	start int    // first unprocessed byte
@@ -72,6 +77,12 @@ func NewReader(r io.Reader, opts ...Option) *Reader {
 	}
 	if !validDelim(o.delimiter) {
 		rd.err = ErrInvalidDelim
+	} else if o.comment != 0 {
+		if !validComment(o.comment, o.delimiter) {
+			rd.err = ErrInvalidComment
+		} else {
+			rd.comment = utf8.AppendRune(nil, o.comment)
+		}
 	}
 	return rd
 }
@@ -83,6 +94,16 @@ func (r *Reader) next() (*rawRecord, error) {
 		return nil, r.err
 	}
 	for {
+		if r.comment != nil && !r.skipComments() {
+			if r.eof {
+				return nil, io.EOF
+			}
+			if err := r.fill(); err != nil {
+				r.err = err
+				return nil, err
+			}
+			continue
+		}
 		recEnd, nlLen, complete, err := r.scan()
 		if err != nil {
 			r.err = err
@@ -158,6 +179,33 @@ func (r *Reader) ReadAll() ([]Record, error) {
 			return records, err
 		}
 		records = append(records, rec.clone())
+	}
+}
+
+// skipComments advances r.start past any comment lines. It reports true when
+// r.start is at a line that is not a comment (or at the end of input), and
+// false when more data is needed. Consumed comment bytes are dropped as they
+// are scanned, so a long comment line never grows the buffer.
+func (r *Reader) skipComments() bool {
+	for {
+		if !r.inComment {
+			avail := r.buf[r.start:r.end]
+			if len(avail) < len(r.comment) {
+				// Too short to tell; wait for more unless it cannot match.
+				return r.eof || !bytes.HasPrefix(r.comment, avail)
+			}
+			if !bytes.HasPrefix(avail, r.comment) {
+				return true
+			}
+			r.inComment = true
+		}
+		i := bytes.IndexByte(r.buf[r.start:r.end], '\n')
+		if i < 0 {
+			r.start = r.end
+			return r.eof
+		}
+		r.start += i + 1
+		r.inComment = false
 	}
 }
 
