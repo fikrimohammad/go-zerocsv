@@ -35,6 +35,7 @@ type Writer struct {
 	useCRLF         bool
 	fieldsPerRecord int // expected fields per record; see WithFieldsPerRecord
 	maxBuf          int // record size cap; see WithMaxBufferSize
+	row             int // index of the next record; reported in WriteError
 	scratch         []byte
 }
 
@@ -74,7 +75,8 @@ func NewWriter(w io.Writer, opts ...Option) *Writer {
 
 // Write writes cols as a single CSV record to the underlying writer. It
 // returns ErrEmptyRecord if cols is empty, or the first error encountered
-// while writing the record.
+// while writing the record. Errors raised while writing a field, including
+// ErrRecordTooLarge, are returned as a *WriteError naming the record and field.
 //
 // If a field count is in effect (see WithFieldsPerRecord) and cols has a
 // different number of fields, Write returns ErrFieldCount. Like encoding/csv,
@@ -88,14 +90,9 @@ func (w *Writer) Write(cols ...Column) error {
 		return ErrEmptyRecord
 	}
 	if w.maxBuf > 0 {
-		sz, err := w.recordSize(cols)
-		if err != nil {
+		if err := w.checkRecordSize(cols); err != nil {
 			w.err = err
 			return err
-		}
-		if sz > w.maxBuf {
-			w.err = ErrRecordTooLarge
-			return ErrRecordTooLarge
 		}
 	}
 	countErr := w.checkFieldCount(len(cols))
@@ -104,18 +101,31 @@ func (w *Writer) Write(cols ...Column) error {
 			w.writeByte(w.comma)
 		}
 		w.writeColumn(&cols[i])
+		if w.err != nil {
+			w.err = w.fieldError(i, w.err)
+			return w.err
+		}
 	}
 	if w.useCRLF {
 		w.writeByte('\r')
 	}
 	w.writeByte('\n')
 	if w.err != nil {
+		// The terminator belongs to the record; blame its last field.
+		w.err = w.fieldError(len(cols)-1, w.err)
 		return w.err
 	}
+	w.row++
 	return countErr
 }
 
-func (w *Writer) recordSize(cols []Column) (int, error) {
+func (w *Writer) fieldError(field int, err error) error {
+	return &WriteError{Row: w.row, Field: field, Err: err}
+}
+
+// checkRecordSize returns a *WriteError wrapping ErrRecordTooLarge, naming the
+// field at which the record crossed maxBuf, or wrapping a FieldValuer error.
+func (w *Writer) checkRecordSize(cols []Column) error {
 	total := len(cols) - 1 // delimiters
 	if w.useCRLF {
 		total += 2
@@ -160,7 +170,7 @@ func (w *Writer) recordSize(cols []Column) (int, error) {
 			if c.valuer != nil {
 				b, err := c.valuer.AppendCSV(w.scratch[:0])
 				if err != nil {
-					return 0, err
+					return w.fieldError(i, err)
 				}
 				w.scratch = b
 				s := bytesToString(w.scratch)
@@ -177,10 +187,10 @@ func (w *Writer) recordSize(cols []Column) (int, error) {
 			}
 		}
 		if total > w.maxBuf {
-			return total, nil
+			return w.fieldError(i, ErrRecordTooLarge)
 		}
 	}
-	return total, nil
+	return nil
 }
 
 // checkFieldCount enforces the expected fields per record. A positive count

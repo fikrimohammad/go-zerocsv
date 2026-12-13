@@ -176,6 +176,19 @@ for _, v := range values {
 }
 ```
 
+### Writer errors
+
+When a field can't be written (a `FieldValuer` error, `ErrRecordTooLarge`, or a
+failing `io.Writer`), the error is a `*zerocsv.WriteError` that gives the 0-based
+record and field index. The field's value is left out of the message.
+
+```go
+var we *zerocsv.WriteError
+if err := w.WriteAll(rows); errors.As(err, &we) {
+	log.Printf("record %d, field %d: %v", we.Row, we.Field, we.Err)
+}
+```
+
 ### Custom Types (Scanner & Valuer)
 
 Custom domain types can control their CSV parsing and formatting with **zero allocations** by implementing `FieldScanner` and `FieldValuer`:

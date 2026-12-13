@@ -824,3 +824,81 @@ func TestWriterMaxBufferSizeEnforcement(t *testing.T) {
 		t.Fatalf("buffered content mismatch: got %q, want %q", got, want)
 	}
 }
+
+// --- WriteError: row and field context -------------------------------------
+
+type errValuer struct{ err error }
+
+func (v errValuer) AppendCSV(dst []byte) ([]byte, error) { return dst, v.err }
+
+// wantWriteError asserts err is a *WriteError at (row, field) wrapping cause.
+func wantWriteError(t *testing.T, err error, row, field int, cause error) {
+	t.Helper()
+	var we *WriteError
+	if !errors.As(err, &we) {
+		t.Fatalf("error = %v (%T), want *WriteError", err, err)
+	}
+	if we.Row != row || we.Field != field {
+		t.Fatalf("WriteError at record %d, field %d, want record %d, field %d", we.Row, we.Field, row, field)
+	}
+	if !errors.Is(err, cause) {
+		t.Fatalf("error = %v, want it to wrap %v", err, cause)
+	}
+}
+
+func TestWriteErrorValuer(t *testing.T) {
+	boom := errors.New("boom")
+	for _, maxBuf := range []int{0, 1024} { // 1024 also exercises the size pre-check
+		var buf bytes.Buffer
+		w := NewWriter(&buf, WithMaxBufferSize(maxBuf))
+		rows := [][]Column{
+			{ColumnString("a"), ColumnInt(1)},
+			{ColumnString("b"), ColumnInt(2)},
+			{ColumnString("c"), ColumnValuer(errValuer{boom})},
+		}
+		err := w.WriteAll(rows)
+		wantWriteError(t, err, 2, 1, boom)
+		if got, want := err.Error(), "zerocsv: write record 2, field 1: boom"; got != want {
+			t.Fatalf("maxBuf=%d: Error() = %q, want %q", maxBuf, got, want)
+		}
+		// Sticky: later calls report the same location.
+		wantWriteError(t, w.Write(ColumnString("d")), 2, 1, boom)
+		wantWriteError(t, w.Flush(), 2, 1, boom)
+	}
+}
+
+func TestWriteErrorRecordTooLarge(t *testing.T) {
+	var buf bytes.Buffer
+	w := NewWriter(&buf, WithMaxBufferSize(10))
+	if err := w.Write(ColumnString("ok")); err != nil {
+		t.Fatal(err)
+	}
+	// The delimiters and newline (4 bytes) count first, then "abc" brings the
+	// total to 7, "de" to 9, "x" to 10 and "y" to 11, over the cap of 10.
+	err := w.Write(ColumnString("abc"), ColumnString("de"), ColumnString("x"), ColumnString("y"))
+	wantWriteError(t, err, 1, 3, ErrRecordTooLarge)
+}
+
+func TestWriteErrorUnderlyingWriter(t *testing.T) {
+	// 4096-byte buffer: the first record fills 4000 bytes, so the second
+	// field of the next record overflows it and hits the failing io.Writer.
+	w := NewWriter(&failWriter{})
+	if err := w.Write(ColumnString(strings.Repeat("a", 3999))); err != nil {
+		t.Fatal(err)
+	}
+	err := w.Write(ColumnString("b"), ColumnString(strings.Repeat("c", 200)))
+	var we *WriteError
+	if !errors.As(err, &we) || we.Row != 1 || we.Field != 1 {
+		t.Fatalf("error = %v, want *WriteError at record 1, field 1", err)
+	}
+}
+
+func TestWriteErrorFieldCountCountsRows(t *testing.T) {
+	// A record that fails the field count is still written, so it counts as a row.
+	boom := errors.New("boom")
+	w := NewWriter(io.Discard, WithFieldsPerRecord(1))
+	if err := w.Write(ColumnString("a"), ColumnString("b")); !errors.Is(err, ErrFieldCount) {
+		t.Fatalf("error = %v, want ErrFieldCount", err)
+	}
+	wantWriteError(t, w.Write(ColumnValuer(errValuer{boom})), 1, 0, boom)
+}
