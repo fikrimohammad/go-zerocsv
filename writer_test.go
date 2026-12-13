@@ -102,7 +102,7 @@ func TestWriteBasic(t *testing.T) {
 func TestWriteEmptyRecord(t *testing.T) {
 	var buf bytes.Buffer
 	w := NewWriter(&buf)
-	if err := w.Write(); err != ErrEmptyRecord {
+	if err := w.Write(); !errors.Is(err, ErrEmptyRecord) {
 		t.Fatalf("Write() error = %v, want %v", err, ErrEmptyRecord)
 	}
 	if err := w.Flush(); err != nil {
@@ -378,6 +378,114 @@ func TestErrorDuringWrite(t *testing.T) {
 	}
 }
 
+var errBadValue = errors.New("bad value")
+
+type failValuer struct{}
+
+func (failValuer) AppendCSV(dst []byte) ([]byte, error) { return dst, errBadValue }
+
+func TestWriteErrorReportsRowAndField(t *testing.T) {
+	s := ColumnString
+	tests := []struct {
+		name      string
+		dst       io.Writer
+		opts      []Option
+		rows      [][]Column // all but the last must write cleanly
+		wantField int
+		wantErr   error // nil: only the message is checked
+		wantMsg   string
+		sticky    bool
+	}{
+		{
+			name:    "empty record",
+			rows:    [][]Column{{s("a")}, {}},
+			wantErr: ErrEmptyRecord,
+			wantMsg: "zerocsv: write row 2: zerocsv: empty record",
+		},
+		{
+			name:    "field count",
+			rows:    [][]Column{{s("a"), s("b")}, {s("c")}},
+			wantErr: ErrFieldCount,
+			wantMsg: "zerocsv: write row 2: wrong number of fields",
+		},
+		{
+			name:      "valuer error",
+			rows:      [][]Column{{s("a"), s("b"), s("c")}, {s("a"), s("b"), ColumnValuer(failValuer{})}},
+			wantField: 3,
+			wantErr:   errBadValue,
+			wantMsg:   "zerocsv: write row 2, field 3: bad value",
+			sticky:    true,
+		},
+		{
+			name:      "valuer error during size check",
+			opts:      []Option{WithMaxBufferSize(1024)},
+			rows:      [][]Column{{s("a"), s("b"), s("c")}, {s("a"), s("b"), ColumnValuer(failValuer{})}},
+			wantField: 3,
+			wantErr:   errBadValue,
+			wantMsg:   "zerocsv: write row 2, field 3: bad value",
+			sticky:    true,
+		},
+		{
+			name:      "record too large",
+			opts:      []Option{WithMaxBufferSize(10)},
+			rows:      [][]Column{{s("a"), s("b")}, {s("a"), s(strings.Repeat("x", 20))}},
+			wantField: 2,
+			wantErr:   ErrRecordTooLarge,
+			wantMsg:   "zerocsv: write row 2, field 2: zerocsv: record larger than the maximum buffer size",
+			sticky:    true,
+		},
+		{
+			// "ab\n" plus "c" fill the 4-byte buffer; the delimiter before
+			// field 2 forces a flush into the failing writer.
+			name:      "io error",
+			dst:       &failWriter{},
+			opts:      []Option{WithBufferSize(4)},
+			rows:      [][]Column{{s("ab")}, {s("c"), s("dddddddd")}},
+			wantField: 2,
+			wantMsg:   "zerocsv: write row 2, field 2: boom",
+			sticky:    true,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			dst := tc.dst
+			if dst == nil {
+				dst = io.Discard
+			}
+			w := NewWriter(dst, tc.opts...)
+			last := len(tc.rows) - 1
+			for i, row := range tc.rows[:last] {
+				if err := w.Write(row...); err != nil {
+					t.Fatalf("Write(row %d): %v", i+1, err)
+				}
+			}
+			err := w.Write(tc.rows[last]...)
+			var we *WriteError
+			if !errors.As(err, &we) {
+				t.Fatalf("error = %#v, want *WriteError", err)
+			}
+			if we.Row != len(tc.rows) || we.Field != tc.wantField {
+				t.Fatalf("row, field = %d, %d, want %d, %d", we.Row, we.Field, len(tc.rows), tc.wantField)
+			}
+			if tc.wantErr != nil && !errors.Is(err, tc.wantErr) {
+				t.Fatalf("error = %v, want wrapping %v", err, tc.wantErr)
+			}
+			if got := err.Error(); got != tc.wantMsg {
+				t.Fatalf("message = %q, want %q", got, tc.wantMsg)
+			}
+			// A fatal error keeps pointing at the row that failed; a
+			// non-fatal one lets the next row through.
+			next := w.Write(tc.rows[0]...)
+			if tc.sticky && next != err {
+				t.Fatalf("next Write = %v, want sticky %v", next, err)
+			}
+			if !tc.sticky && next != nil {
+				t.Fatalf("next Write = %v, want nil", next)
+			}
+		})
+	}
+}
+
 // --- conformance ----------------------------------------------------------
 
 func TestRoundTripAgainstEncodingCSV(t *testing.T) {
@@ -614,7 +722,7 @@ func TestWriteFieldsPerRecordEmptyRecord(t *testing.T) {
 	w := NewWriter(&buf, WithFieldsPerRecord(2))
 
 	// An empty record is still ErrEmptyRecord, and does not set the count.
-	if err := w.Write(); err != ErrEmptyRecord {
+	if err := w.Write(); !errors.Is(err, ErrEmptyRecord) {
 		t.Fatalf("Write() error = %v, want ErrEmptyRecord", err)
 	}
 	if err := w.Write(ColumnString("a"), ColumnString("b")); err != nil {

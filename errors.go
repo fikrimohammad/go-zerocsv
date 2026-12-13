@@ -1,6 +1,9 @@
 package zerocsv
 
-import "errors"
+import (
+	"errors"
+	"fmt"
+)
 
 // Sentinel errors returned by Reader, Writer, and Record operations.
 var (
@@ -34,3 +37,26 @@ var (
 	// ErrNilDestinationPointer is returned by Record.Scan when a typed pointer destination is nil.
 	ErrNilDestinationPointer = errors.New("destination pointer is nil")
 )
+
+// WriteError is returned by Writer.Write and WriteAll when a record fails to
+// be written. It reports which record and field failed and wraps the
+// underlying error, so errors.Is(err, ErrFieldCount) and similar checks keep
+// working.
+//
+// Errors that do not belong to a record — ErrInvalidDelim from NewWriter and
+// errors surfaced by Flush, whose buffered data may span many records — are
+// returned unwrapped.
+type WriteError struct {
+	Row   int   // 1-based count of records passed to Write over the Writer's lifetime
+	Field int   // 1-based field index, or 0 if the error concerns the whole record
+	Err   error // the underlying error
+}
+
+func (e *WriteError) Error() string {
+	if e.Field == 0 {
+		return fmt.Sprintf("zerocsv: write row %d: %v", e.Row, e.Err)
+	}
+	return fmt.Sprintf("zerocsv: write row %d, field %d: %v", e.Row, e.Field, e.Err)
+}
+
+func (e *WriteError) Unwrap() error { return e.Err }
