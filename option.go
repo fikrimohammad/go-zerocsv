@@ -1,5 +1,7 @@
 package zerocsv
 
+import "unicode/utf8"
+
 // DefaultDelimiter is the standard comma delimiter for CSV files.
 const DefaultDelimiter = ','
 
@@ -21,6 +23,7 @@ type options struct {
 	fieldsPerRecord int
 	maxBuf          int
 	bufSize         int
+	comment         rune
 }
 
 func defaultOptions() *options {
@@ -90,6 +93,18 @@ func WithFieldsPerRecord(n int) Option {
 	}
 }
 
+// WithComment makes the Reader skip lines that begin with the comment rune c,
+// for example '#'. Like encoding/csv, c must be the very first character of
+// the line (no leading whitespace), and a line inside a quoted field is never
+// treated as a comment. A c of 0 disables comments (the default). c must be a
+// valid rune that is not '"', '\r', '\n', utf8.RuneError or the delimiter;
+// otherwise the Reader is marked as failed with ErrInvalidComment.
+func WithComment(c rune) Option {
+	return func(o *options) {
+		o.comment = c
+	}
+}
+
 // WithMaxBufferSize caps the Writer or Reader's internal buffer at n bytes.
 // For a Reader, a record larger than n cannot be parsed in memory, so Read
 // returns ErrRecordTooLarge rather than letting the buffer grow without bound.
@@ -107,4 +122,10 @@ func WithMaxBufferSize(n int) Option {
 // parsing of any multibyte text.
 func validDelim(c byte) bool {
 	return c != 0 && c != '"' && c != '\r' && c != '\n' && c <= maxDelimByte
+}
+
+// validComment reports whether c is a usable comment rune for delimiter delim.
+func validComment(c rune, delim byte) bool {
+	return c != '"' && c != '\r' && c != '\n' && c != rune(delim) &&
+		utf8.ValidRune(c) && c != utf8.RuneError
 }

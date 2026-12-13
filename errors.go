@@ -8,6 +8,10 @@ var (
 	// structure is configured on a Writer or Reader.
 	ErrInvalidDelim = errors.New("zerocsv: invalid field delimiter")
 
+	// ErrInvalidComment is returned when an unusable comment rune is configured
+	// on a Reader with WithComment.
+	ErrInvalidComment = errors.New("zerocsv: invalid comment rune")
+
 	// ErrEmptyRecord is returned when attempting to write an empty record or scan a record with no fields.
 	ErrEmptyRecord = errors.New("zerocsv: empty record")
 

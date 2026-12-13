@@ -8,6 +8,8 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"testing/iotest"
+	"unicode/utf8"
 )
 
 func readAllZerocsv(t *testing.T, input string, opts ...Option) ([][]string, error) {
@@ -1046,4 +1048,113 @@ func TestReaderUTF8AndEmojiContent(t *testing.T) {
 	if id != 4 || name != "David" || text != "Multi-line\n🌟 Sparkle" || emoji != "✨" {
 		t.Fatalf("row 4: got (%d, %q, %q, %q)", id, name, text, emoji)
 	}
+}
+
+func TestReadComment(t *testing.T) {
+	input := "#header comment\na,b\n# indented? no, still a comment\n #not a comment\n\"x\n#in quotes\",y\nc,d\n#trailing"
+	want := [][]string{{"a", "b"}, {" #not a comment"}, {"x\n#in quotes", "y"}, {"c", "d"}}
+	got, err := readAllZerocsv(t, input, WithComment('#'), WithFieldsPerRecord(-1))
+	if err != nil {
+		t.Fatalf("readAll: %v", err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+}
+
+func TestReadCommentChunked(t *testing.T) {
+	// A multi-byte comment rune split across one-byte reads, a comment line
+	// longer than a capped buffer, and a line that only shares the rune's
+	// first byte ('§' is 0xC2 0xA7, '¢' is 0xC2 0xA2).
+	input := "§" + strings.Repeat("z", 100) + "\na,b\n§c\r\n¢,d\n§"
+	r := NewReader(&oneByteReader{data: []byte(input)}, WithComment('§'), WithMaxBufferSize(8))
+	var got [][]string
+	for {
+		rec, err := r.Read()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatalf("Read: %v", err)
+		}
+		got = append(got, rec.Strings())
+	}
+	if want := [][]string{{"a", "b"}, {"¢", "d"}}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+}
+
+func TestReaderInvalidComment(t *testing.T) {
+	for _, c := range []rune{',', '"', '\r', '\n', utf8.RuneError, -1, 0xD800} {
+		r := NewReader(strings.NewReader("a,b\n"), WithComment(c))
+		if err := r.Error(); !errors.Is(err, ErrInvalidComment) {
+			t.Fatalf("Error() = %v for comment %q, want ErrInvalidComment", err, c)
+		}
+	}
+	if err := NewReader(strings.NewReader(""), WithDelimiter(';'), WithComment(',')).Error(); err != nil {
+		t.Fatalf("Error() = %v for comment ',' with ';' delimiter, want nil", err)
+	}
+}
+
+func TestReaderCommentZeroAllocs(t *testing.T) {
+	input := strings.Repeat("#comment\na,b,c\n", 100)
+	r := NewReader(strings.NewReader(input), WithComment('#'))
+	if _, err := r.Read(); err != nil { // allocate the buffer up front
+		t.Fatalf("Read: %v", err)
+	}
+	allocs := testing.AllocsPerRun(50, func() {
+		if _, err := r.Read(); err != nil {
+			t.Fatalf("Read: %v", err)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("Read allocated %v times per record, want 0", allocs)
+	}
+}
+
+func FuzzReaderConformanceComment(f *testing.F) {
+	seeds := []string{
+		"#c\na,b\n",
+		"a,b\n#c\n",
+		"#c",
+		" #c\n",
+		"\"a\n#b\",c\n",
+		"§c\r\na\n",
+		"¢,§\n§",
+		"#\n\n#\r\n",
+	}
+	for _, s := range seeds {
+		f.Add([]byte(s))
+	}
+	f.Fuzz(func(t *testing.T, data []byte) {
+		for _, comment := range []rune{'#', '§'} {
+			sr := csv.NewReader(bytes.NewReader(data))
+			sr.FieldsPerRecord = -1
+			sr.Comment = comment
+			want, wantErr := sr.ReadAll()
+
+			// One-byte reads exercise every buffer boundary.
+			r := NewReader(iotest.OneByteReader(bytes.NewReader(data)), WithComment(comment), WithFieldsPerRecord(-1))
+			var got [][]string
+			var gotErr error
+			for {
+				rec, err := r.Read()
+				if err == io.EOF {
+					break
+				}
+				if err != nil {
+					gotErr = err
+					break
+				}
+				got = append(got, rec.Strings())
+			}
+
+			if (wantErr != nil) != (gotErr != nil) {
+				t.Fatalf("comment %q: stdlib err=%v, zerocsv err=%v: input=%q", comment, wantErr, gotErr, data)
+			}
+			if wantErr == nil && !reflect.DeepEqual(want, got) {
+				t.Fatalf("comment %q mismatch: input=%q\n std=%q\n got=%q", comment, data, want, got)
+			}
+		}
+	})
 }
