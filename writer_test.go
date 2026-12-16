@@ -18,32 +18,32 @@ import (
 // --- constructors ---------------------------------------------------------
 
 func TestColumnConstructors(t *testing.T) {
-	if c := ColumnString("hi"); c.kind != columnString || c.Kind() != ColumnKindString || c.s != "hi" {
+	if c := ColumnString("hi"); c.kind != ColumnKindString || c.Kind() != ColumnKindString || c.s != "hi" {
 		t.Fatalf("ColumnString: %+v", c)
 	}
-	if c := ColumnBytes([]byte("hi")); c.kind != columnBytes || c.Kind() != ColumnKindBytes || c.s != "hi" {
+	if c := ColumnBytes([]byte("hi")); c.kind != ColumnKindBytes || c.Kind() != ColumnKindBytes || c.s != "hi" {
 		t.Fatalf("ColumnBytes: %+v", c)
 	}
-	if c := ColumnInt(-42); c.kind != columnInt || c.Kind() != ColumnKindInt || int64(c.n) != -42 {
+	if c := ColumnInt(-42); c.kind != ColumnKindInt || c.Kind() != ColumnKindInt || int64(c.n) != -42 {
 		t.Fatalf("ColumnInt: %+v", c)
 	}
-	if c := ColumnUint(42); c.kind != columnUint || c.Kind() != ColumnKindUint || c.n != 42 {
+	if c := ColumnUint(42); c.kind != ColumnKindUint || c.Kind() != ColumnKindUint || c.n != 42 {
 		t.Fatalf("ColumnUint: %+v", c)
 	}
-	if c := ColumnFloat64(2.5); c.kind != columnFloat || c.Kind() != ColumnKindFloat || math.Float64frombits(c.n) != 2.5 {
+	if c := ColumnFloat64(2.5); c.kind != ColumnKindFloat || c.Kind() != ColumnKindFloat || math.Float64frombits(c.n) != 2.5 {
 		t.Fatalf("ColumnFloat64: %+v", c)
 	}
-	if c := ColumnFloat32(1.5); c.kind != columnFloat32 || c.Kind() != ColumnKindFloat32 || math.Float64frombits(c.n) != 1.5 {
+	if c := ColumnFloat32(1.5); c.kind != ColumnKindFloat32 || c.Kind() != ColumnKindFloat32 || math.Float64frombits(c.n) != 1.5 {
 		t.Fatalf("ColumnFloat32: %+v", c)
 	}
-	if c := ColumnBool(true); c.kind != columnBool || c.Kind() != ColumnKindBool || c.n != 1 {
+	if c := ColumnBool(true); c.kind != ColumnKindBool || c.Kind() != ColumnKindBool || c.n != 1 {
 		t.Fatalf("ColumnBool(true): %+v", c)
 	}
-	if c := ColumnBool(false); c.kind != columnBool || c.Kind() != ColumnKindBool || c.n != 0 {
+	if c := ColumnBool(false); c.kind != ColumnKindBool || c.Kind() != ColumnKindBool || c.n != 0 {
 		t.Fatalf("ColumnBool(false): %+v", c)
 	}
 	tv := testFieldValuer{"x"}
-	if c := ColumnValuer(tv); c.kind != columnValuer || c.Kind() != ColumnKindValuer || c.valuer != tv {
+	if c := ColumnValuer(tv); c.kind != ColumnKindValuer || c.Kind() != ColumnKindValuer || c.valuer != tv {
 		t.Fatalf("ColumnValuer: %+v", c)
 	}
 }

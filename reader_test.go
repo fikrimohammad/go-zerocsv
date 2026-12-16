@@ -777,24 +777,6 @@ func TestReaderWithBufferSize(t *testing.T) {
 	}
 }
 
-func TestReaderPreallocatedFields(t *testing.T) {
-	// When fieldsPerRecord > 0, fields and fieldSpans are pre-allocated with matching capacity.
-	r := NewReader(strings.NewReader("1,2,3,4,5,6\n"), WithFieldsPerRecord(6))
-	if cap(r.fields) != 6 {
-		t.Fatalf("cap(r.fields) = %d, want 6", cap(r.fields))
-	}
-	if cap(r.fieldSpans) != 6 {
-		t.Fatalf("cap(r.fieldSpans) = %d, want 6", cap(r.fieldSpans))
-	}
-	rec, err := r.Read()
-	if err != nil {
-		t.Fatalf("Read: %v", err)
-	}
-	if rec.Len() != 6 {
-		t.Fatalf("rec.Len() = %d, want 6", rec.Len())
-	}
-}
-
 func readAllStdlibLazy(input string) ([][]string, error) {
 	r := csv.NewReader(strings.NewReader(input))
 	r.FieldsPerRecord = -1

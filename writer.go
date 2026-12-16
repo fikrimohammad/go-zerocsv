@@ -90,17 +90,10 @@ func NewWriter(w io.Writer, opts ...Option) *Writer {
 		quoteTyped:      strings.IndexByte(typedColumnBytes, o.delimiter) >= 0,
 	}
 	bufSize := o.bufSize
-	if bufSize <= 0 {
-		bufSize = DefaultBufferSize
-	}
 	if o.maxBuf > 0 && bufSize > o.maxBuf {
 		bufSize = o.maxBuf
 	}
-	if bw, ok := w.(*bufio.Writer); ok && bw.Size() >= bufSize && (o.maxBuf <= 0 || bw.Size() <= o.maxBuf) {
-		wr.w = bw
-	} else {
-		wr.w = bufio.NewWriterSize(w, bufSize)
-	}
+	wr.w = bufio.NewWriterSize(w, bufSize) // reuses w if it is already large enough
 	if !validDelim(o.delimiter) {
 		wr.err = ErrInvalidDelim
 	}
@@ -136,12 +129,16 @@ func (w *Writer) Write(cols ...Column) error {
 		if i > 0 {
 			w.writeByte(w.comma)
 		}
-		if cols[i].kind == columnValuer {
+		c := &cols[i]
+		switch c.kind {
+		case ColumnKindString, ColumnKindBytes:
+			w.writeField(c.s)
+		case ColumnKindValuer:
 			w.writeField(w.valuerText(valuers))
 			valuers++
-			continue
+		default:
+			w.writeTyped(w.typedText(c))
 		}
-		w.writeColumn(&cols[i])
 	}
 	if w.useCRLF {
 		w.writeByte('\r')
@@ -161,7 +158,7 @@ func (w *Writer) formatValuers(cols []Column) error {
 	w.valuerEnds = w.valuerEnds[:0]
 	for i := range cols {
 		c := &cols[i]
-		if c.kind != columnValuer {
+		if c.kind != ColumnKindValuer {
 			continue
 		}
 		if c.valuer != nil {
@@ -227,25 +224,13 @@ func (w *Writer) recordSize(cols []Column) int {
 	for i := range cols {
 		c := &cols[i]
 		switch c.kind {
-		case columnString, columnBytes:
+		case ColumnKindString, ColumnKindBytes:
 			total += w.fieldSize(c.s)
-		case columnInt:
-			w.scratch = strconv.AppendInt(w.scratch[:0], int64(c.n), 10)
-			total += w.typedSize(bytesToString(w.scratch))
-		case columnUint:
-			w.scratch = strconv.AppendUint(w.scratch[:0], c.n, 10)
-			total += w.typedSize(bytesToString(w.scratch))
-		case columnFloat:
-			w.scratch = strconv.AppendFloat(w.scratch[:0], math.Float64frombits(c.n), 'f', -1, 64)
-			total += w.typedSize(bytesToString(w.scratch))
-		case columnFloat32:
-			w.scratch = strconv.AppendFloat(w.scratch[:0], math.Float64frombits(c.n), 'f', -1, 32)
-			total += w.typedSize(bytesToString(w.scratch))
-		case columnBool:
-			total += w.typedSize(boolText(c.n))
-		case columnValuer:
+		case ColumnKindValuer:
 			total += w.fieldSize(w.valuerText(valuers))
 			valuers++
+		default:
+			total += w.typedSize(w.typedText(c))
 		}
 		if total > w.maxBuf {
 			return total
@@ -321,34 +306,22 @@ func (w *Writer) FieldsPerRecord() int {
 	return w.fieldsPerRecord
 }
 
-// writeColumn writes any column except a FieldValuer, which Write handles.
-func (w *Writer) writeColumn(c *Column) {
+// typedText returns the text of a number or bool column. It is valid until the
+// next call to typedText.
+func (w *Writer) typedText(c *Column) string {
 	switch c.kind {
-	case columnString, columnBytes:
-		w.writeField(c.s)
-	case columnInt:
+	case ColumnKindInt:
 		w.scratch = strconv.AppendInt(w.scratch[:0], int64(c.n), 10)
-		w.writeTyped(bytesToString(w.scratch))
-	case columnUint:
+	case ColumnKindUint:
 		w.scratch = strconv.AppendUint(w.scratch[:0], c.n, 10)
-		w.writeTyped(bytesToString(w.scratch))
-	case columnFloat:
+	case ColumnKindFloat:
 		w.scratch = strconv.AppendFloat(w.scratch[:0], math.Float64frombits(c.n), 'f', -1, 64)
-		w.writeTyped(bytesToString(w.scratch))
-	case columnFloat32:
+	case ColumnKindFloat32:
 		w.scratch = strconv.AppendFloat(w.scratch[:0], math.Float64frombits(c.n), 'f', -1, 32)
-		w.writeTyped(bytesToString(w.scratch))
-	case columnBool:
-		w.writeTyped(boolText(c.n))
+	case ColumnKindBool:
+		w.scratch = strconv.AppendBool(w.scratch[:0], c.n != 0)
 	}
-}
-
-// boolText returns the text of a bool column with payload n.
-func boolText(n uint64) string {
-	if n != 0 {
-		return "true"
-	}
-	return "false"
+	return bytesToString(w.scratch)
 }
 
 // writeTyped writes the text of a number or bool. Such text needs quotes only

@@ -1,13 +1,12 @@
 package zerocsv
 
+import "unicode/utf8"
+
 // DefaultDelimiter is the standard comma delimiter for CSV files.
 const DefaultDelimiter = ','
 
 // DefaultBufferSize is the initial capacity of the Reader's reusable buffer (4 KB).
 const DefaultBufferSize = 4096
-
-// maxDelimByte is the maximum single-byte ASCII code point allowed as a delimiter.
-const maxDelimByte = 0x7f
 
 // Option configures a Writer or Reader at construction time.
 type Option func(*options)
@@ -109,5 +108,5 @@ func WithMaxBufferSize(n int) Option {
 // could never match, and a raw non-ASCII byte would silently corrupt the
 // parsing of any multibyte text.
 func validDelim(c byte) bool {
-	return c != 0 && c != '"' && c != '\r' && c != '\n' && c <= maxDelimByte
+	return c != 0 && c != '"' && c != '\r' && c != '\n' && c < utf8.RuneSelf
 }

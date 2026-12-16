@@ -30,7 +30,6 @@ type Reader struct {
 	readErr   error     // read error that arrived with data; see fill
 
 	err        error       // sticky error
-	rec        rawRecord   // reused record wrapper
 	fields     [][]byte    // reused field views
 	fieldSpans []fieldSpan // field boundaries recorded by scan, consumed by decode
 }
@@ -63,15 +62,6 @@ type scanState struct {
 // after which the Reader gives up, the same limit as package bufio.
 const maxEmptyReads = 100
 
-// rawRecord is an unexported parsed CSV record backing Reader.next.
-type rawRecord struct {
-	fields [][]byte
-}
-
-func (r *rawRecord) len() int {
-	return len(r.fields)
-}
-
 // NewReader returns a Reader that parses CSV records from r, applying opts.
 // An invalid delimiter marks the Reader as failed; Read, ReadAll and Error
 // report the error.
@@ -88,19 +78,16 @@ func NewReader(r io.Reader, opts ...Option) *Reader {
 		maxBuf:          o.maxBuf,
 		bufSize:         o.bufSize,
 	}
-	if o.fieldsPerRecord > 0 {
-		rd.fields = make([][]byte, 0, o.fieldsPerRecord)
-		rd.fieldSpans = make([]fieldSpan, 0, o.fieldsPerRecord)
-	}
 	if !validDelim(o.delimiter) {
 		rd.err = ErrInvalidDelim
 	}
 	return rd
 }
 
-// next parses and returns the next raw record, or io.EOF when no records remain.
-func (r *Reader) next() (*rawRecord, error) {
-	r.rec.fields = nil
+// next parses and returns the fields of the next record, or io.EOF when no
+// records remain. The fields are nil unless a record was read, which includes
+// a record returned together with ErrFieldCount.
+func (r *Reader) next() ([][]byte, error) {
 	if r.err != nil {
 		return nil, r.err
 	}
@@ -116,13 +103,10 @@ func (r *Reader) next() (*rawRecord, error) {
 				r.start = recEnd + nlLen
 				continue
 			}
-			r.rec.fields = r.decode()
+			fields := r.decode()
 			r.start = recEnd + nlLen
 			r.recordsRead++
-			if err := r.checkFieldCount(r.rec.len()); err != nil {
-				return &r.rec, err
-			}
-			return &r.rec, nil
+			return fields, r.checkFieldCount(len(fields))
 		}
 		if r.eof {
 			return nil, io.EOF
@@ -148,14 +132,14 @@ func (r *Reader) next() (*rawRecord, error) {
 //
 // If no more records remain, Read returns a zero Record with io.EOF.
 func (r *Reader) Read() (Record, error) {
-	rec, err := r.next()
-	if rec == nil {
+	fields, err := r.next()
+	if fields == nil {
 		return Record{}, err
 	}
 	return Record{
 		err:     err,
 		isFirst: r.recordsRead == 1,
-		fields:  rec.fields,
+		fields:  fields,
 	}, err
 }
 
@@ -464,9 +448,6 @@ func (r *Reader) fill() error {
 	if r.end == len(r.buf) {
 		if len(r.buf) == 0 {
 			size := r.bufSize
-			if size <= 0 {
-				size = DefaultBufferSize
-			}
 			if r.maxBuf > 0 && size > r.maxBuf {
 				size = r.maxBuf
 			}
