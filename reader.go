@@ -48,11 +48,14 @@ type fieldSpan struct {
 // rather than from the start of the record, keeps parse time linear in the
 // record size. The offsets are into buf, so fill adjusts them when it moves
 // the data.
+//
+// The position of a closing quote is not part of it: a quote is only known to
+// close a field once the byte after it has arrived, and scan then finishes the
+// field without stopping.
 type scanState struct {
 	active     bool
 	pos        int // first byte whose meaning is not yet decided
 	fieldStart int
-	closedAt   int
 	inQuotes   bool
 }
 
@@ -229,8 +232,7 @@ func (r *Reader) scan() (recEnd, nlLen int, complete bool, err error) {
 	inQuotes := false
 	closedAt := -1 // position of the current field's closing quote, if closed
 	if r.suspended.active {
-		pos, fieldStart = r.suspended.pos, r.suspended.fieldStart
-		inQuotes, closedAt = r.suspended.inQuotes, r.suspended.closedAt
+		pos, fieldStart, inQuotes = r.suspended.pos, r.suspended.fieldStart, r.suspended.inQuotes
 		r.suspended.active = false
 	} else {
 		r.fieldSpans = r.fieldSpans[:0]
@@ -245,7 +247,7 @@ func (r *Reader) scan() (recEnd, nlLen int, complete bool, err error) {
 					if !r.eof {
 						// Only the next read tells whether this is the end of
 						// input, so it must not be skipped yet.
-						return r.suspend(pos, fieldStart, closedAt, inQuotes)
+						return r.suspend(pos, fieldStart, inQuotes)
 					}
 					// Trailing '\r' at EOF is a stripped terminator, even
 					// inside quotes, matching the standard library.
@@ -290,7 +292,7 @@ func (r *Reader) scan() (recEnd, nlLen int, complete bool, err error) {
 						pos++
 						continue
 					}
-					return r.suspend(pos, fieldStart, closedAt, inQuotes)
+					return r.suspend(pos, fieldStart, inQuotes)
 				default:
 					if r.lazyQuotes {
 						pos++ // literal quote, field stays quoted
@@ -307,7 +309,7 @@ func (r *Reader) scan() (recEnd, nlLen int, complete bool, err error) {
 				pos++
 				continue
 			}
-			return r.suspend(pos, fieldStart, closedAt, inQuotes)
+			return r.suspend(pos, fieldStart, inQuotes)
 		}
 
 		switch c {
@@ -342,7 +344,7 @@ func (r *Reader) scan() (recEnd, nlLen int, complete bool, err error) {
 			if r.eof {
 				return r.recordField(pos, 1, fieldStart, pos, closedAt == pos-1)
 			}
-			return r.suspend(pos, fieldStart, closedAt, inQuotes)
+			return r.suspend(pos, fieldStart, inQuotes)
 		default:
 			pos++
 		}
@@ -361,18 +363,17 @@ func (r *Reader) scan() (recEnd, nlLen int, complete bool, err error) {
 		}
 		return r.recordField(r.end, 0, fieldStart, r.end, closedAt == r.end-1)
 	}
-	return r.suspend(pos, fieldStart, closedAt, inQuotes)
+	return r.suspend(pos, fieldStart, inQuotes)
 }
 
 // suspend saves the state of a scan that needs more data and returns scan's
 // "incomplete" result. pos must be the first byte whose meaning depends on
 // data that has not arrived yet.
-func (r *Reader) suspend(pos, fieldStart, closedAt int, inQuotes bool) (int, int, bool, error) {
+func (r *Reader) suspend(pos, fieldStart int, inQuotes bool) (int, int, bool, error) {
 	r.suspended = scanState{
 		active:     true,
 		pos:        pos,
 		fieldStart: fieldStart,
-		closedAt:   closedAt,
 		inQuotes:   inQuotes,
 	}
 	return 0, 0, false, nil
@@ -383,9 +384,6 @@ func (r *Reader) suspend(pos, fieldStart, closedAt int, inQuotes bool) (int, int
 func (r *Reader) shiftScan(n int) {
 	r.suspended.pos -= n
 	r.suspended.fieldStart -= n
-	if r.suspended.closedAt >= 0 {
-		r.suspended.closedAt -= n
-	}
 	for i := range r.fieldSpans {
 		r.fieldSpans[i].start -= n
 		r.fieldSpans[i].end -= n
