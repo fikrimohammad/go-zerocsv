@@ -20,7 +20,6 @@ func TestReadAllAndScan(t *testing.T) {
 		t.Fatalf("got %d records, want 3", len(records))
 	}
 
-	// First record is the header.
 	if !records[0].IsFirst() {
 		t.Fatal("first record: IsFirst = false, want true")
 	}
@@ -32,7 +31,6 @@ func TestReadAllAndScan(t *testing.T) {
 		t.Fatalf("header = %q/%q/%q/%q", h1, h2, h3, h4)
 	}
 
-	// Data rows.
 	for i, rec := range records[1:] {
 		if rec.IsFirst() {
 			t.Fatalf("data row %d: IsFirst = true, want false", i)
@@ -140,7 +138,7 @@ func TestRecordScanNilPointers(t *testing.T) {
 	var nilStr *string
 	var nilFloat *float64
 
-	// Each nil pointer should return an error, not panic
+	// Each nil pointer returns an error.
 	if err := rec.Scan(nilInt, &nilStr, &nilFloat); err == nil {
 		t.Fatal("Scan with nil *int destination: want error, got nil")
 	}
@@ -198,7 +196,7 @@ func TestReadAllFieldCountStopsAtError(t *testing.T) {
 	if !errors.Is(err, ErrFieldCount) {
 		t.Fatalf("ReadAll error = %v, want ErrFieldCount", err)
 	}
-	// encoding/csv.ReadAll stops on ErrFieldCount and returns records read up to the error
+	// ReadAll stops at the mismatched record and includes it.
 	if len(records) != 3 {
 		t.Fatalf("got %d records, want 3 (including the mismatched record)", len(records))
 	}
@@ -208,7 +206,6 @@ func TestReadFieldCountReturnsRecordAndError(t *testing.T) {
 	input := "a,b\n1,2\nx\ny,z\n"
 	r := NewReader(strings.NewReader(input), WithFieldsPerRecord(2))
 
-	// Row 0
 	rec0, err := r.Read()
 	if err != nil {
 		t.Fatalf("Read(0): %v", err)
@@ -217,7 +214,6 @@ func TestReadFieldCountReturnsRecordAndError(t *testing.T) {
 		t.Fatalf("rec0 = %q, want [a b]", got)
 	}
 
-	// Row 1
 	rec1, err := r.Read()
 	if err != nil {
 		t.Fatalf("Read(1): %v", err)
@@ -226,7 +222,6 @@ func TestReadFieldCountReturnsRecordAndError(t *testing.T) {
 		t.Fatalf("rec1 = %q, want [1 2]", got)
 	}
 
-	// Row 2 (mismatched)
 	rec2, err := r.Read()
 	if !errors.Is(err, ErrFieldCount) {
 		t.Fatalf("Read(2) error = %v, want ErrFieldCount", err)
@@ -238,7 +233,6 @@ func TestReadFieldCountReturnsRecordAndError(t *testing.T) {
 		t.Fatalf("rec2.Error() = %v, want ErrFieldCount", rec2.Error())
 	}
 
-	// Row 3 (reading continues)
 	rec3, err := r.Read()
 	if err != nil {
 		t.Fatalf("Read(3): %v", err)
@@ -247,7 +241,6 @@ func TestReadFieldCountReturnsRecordAndError(t *testing.T) {
 		t.Fatalf("rec3 = %q, want [y z]", got)
 	}
 
-	// EOF
 	_, err = r.Read()
 	if err != io.EOF {
 		t.Fatalf("Read(4) past EOF = %v, want io.EOF", err)
@@ -309,7 +302,6 @@ func TestScanFieldScanner(t *testing.T) {
 		t.Fatalf("txt = %q, want hello", txt)
 	}
 
-	// Nil pointer safety
 	var nilScanner *testCustomDate
 	if err := records[0].Scan(nilScanner, &txt); !errors.Is(err, ErrNilDestinationPointer) {
 		t.Fatalf("Scan with nil FieldScanner: got error %v, want ErrNilDestinationPointer", err)
@@ -317,14 +309,12 @@ func TestScanFieldScanner(t *testing.T) {
 }
 
 func TestRecordScanEmptyRecordAndNilDestinations(t *testing.T) {
-	// Empty record Scan returns ErrEmptyRecord
 	var emptyRec Record
 	var s string
 	if err := emptyRec.Scan(&s); !errors.Is(err, ErrEmptyRecord) {
 		t.Fatalf("emptyRec.Scan: got %v, want ErrEmptyRecord", err)
 	}
 
-	// Nil destination argument returns ErrNilDestination
 	r := NewReader(strings.NewReader("a,b\n"))
 	rec, err := r.Read()
 	if err != nil {
@@ -334,7 +324,6 @@ func TestRecordScanEmptyRecordAndNilDestinations(t *testing.T) {
 		t.Fatalf("rec.Scan(nil, ...): got %v, want ErrNilDestination", err)
 	}
 
-	// Nil typed pointer returns ErrNilDestinationPointer
 	var nilStr *string
 	if err := rec.Scan(nilStr, &s); !errors.Is(err, ErrNilDestinationPointer) {
 		t.Fatalf("rec.Scan(nilStr, ...): got %v, want ErrNilDestinationPointer", err)

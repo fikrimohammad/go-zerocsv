@@ -6,18 +6,16 @@ import (
 	"strconv"
 )
 
-// FieldScanner is implemented by custom types that can scan their value directly
-// from a raw CSV field byte slice.
+// FieldScanner is implemented by types that parse themselves from the text of
+// a CSV field.
 type FieldScanner interface {
 	ScanCSV(field []byte) error
 }
 
-// Record is a single CSV record parsed by Reader.
+// Record is a single CSV record.
 //
-// A Record obtained from Read() provides safe, encapsulated access to the
-// parsed fields. To achieve zero heap allocations on the hot path, field data
-// is accessed via Scan (for typed values or reusable []byte buffers), String,
-// Bytes, or Strings.
+// The fields of a Record returned by Read are only valid until the next call
+// to Read or ReadAll. Records returned by ReadAll stay valid.
 type Record struct {
 	err     error
 	isFirst bool
@@ -29,21 +27,20 @@ func (rec Record) Len() int {
 	return len(rec.fields)
 }
 
-// IsFirst reports whether this is the first data record produced by the Reader.
+// IsFirst reports whether the record is the first row of the input. Blank
+// lines do not count as rows, but a row with a bad quote does.
 func (rec Record) IsFirst() bool {
 	return rec.isFirst
 }
 
-// Error returns the record-level error (for example ErrFieldCount), or nil
-// if the record was read without error.
+// Error returns the error that Read returned with the record (for example
+// ErrFieldCount), or nil.
 func (rec Record) Error() error {
 	return rec.err
 }
 
-// String returns field i as a string. It returns "" if i is out of range.
-// Note that constructing the return string allocates heap memory. For zero
-// allocations on the hot path, use Scan with typed values or Bytes with a
-// reusable slice.
+// String returns field i as a newly allocated string, or "" if i is out of
+// range.
 func (rec Record) String(i int) string {
 	if i < 0 || i >= len(rec.fields) {
 		return ""
@@ -51,10 +48,8 @@ func (rec Record) String(i int) string {
 	return string(rec.fields[i])
 }
 
-// Bytes copies field i into dst[:len(field)] and returns the subslice,
-// growing dst only if cap(dst) is too small. If i is out of range it returns
-// dst[:0]. When dst has sufficient capacity, Bytes performs zero heap
-// allocations.
+// Bytes copies field i into dst and returns the result, allocating only if the
+// capacity of dst is too small. If i is out of range it returns dst[:0].
 func (rec Record) Bytes(i int, dst []byte) []byte {
 	if i < 0 || i >= len(rec.fields) {
 		return dst[:0]
@@ -69,7 +64,7 @@ func (rec Record) Bytes(i int, dst []byte) []byte {
 	return dst
 }
 
-// Strings returns all fields as a slice of newly allocated strings.
+// Strings returns all fields as newly allocated strings.
 func (rec Record) Strings() []string {
 	if len(rec.fields) == 0 {
 		return nil
@@ -81,8 +76,7 @@ func (rec Record) Strings() []string {
 	return out
 }
 
-// clone returns an owned copy of the record where all field byte slices are
-// duplicated, ensuring the record remains valid independently of the reader.
+// clone returns a copy of the record that owns its field data.
 func (rec Record) clone() Record {
 	owned := make([][]byte, len(rec.fields))
 	for i, f := range rec.fields {
@@ -95,20 +89,18 @@ func (rec Record) clone() Record {
 	}
 }
 
-// Scan unpacks the record's fields into the destination pointers dst in order.
-// The number of destinations must match Len() exactly.
+// Scan converts the fields of the record, in order, into the values that dst
+// point to. The number of destinations must match Len.
 //
 // Supported destination types:
-//   - *string: allocates a string (note: use *[]byte or primitives for 0 allocs)
-//   - *[]byte: copies bytes into existing slice capacity without allocation
-//   - *bool: parses bool ("true", "false", "1", "0", etc.) in-place (0 allocs)
-//   - *int, *int8, *int16, *int32, *int64: parses integer in-place (0 allocs)
-//   - *uint, *uint8, *uint16, *uint32, *uint64, *uintptr: parses unsigned integer in-place (0 allocs)
-//   - *float32, *float64: parses float in-place (0 allocs)
-//   - FieldScanner: delegates parsing to custom ScanCSV method (0 allocs)
+//   - *string
+//   - *[]byte, reusing its capacity
+//   - *bool, as accepted by strconv.ParseBool
+//   - pointers to all integer and float types
+//   - FieldScanner
 //
-// Scan returns an error if the number of destinations does not match Len(), if
-// any destination pointer is nil, or if parsing fails.
+// Scan allocates for a *string, for a *[]byte with too little capacity, and
+// for a number or bool field longer than 32 bytes.
 func (rec Record) Scan(dst ...any) error {
 	if len(rec.fields) == 0 && rec.err == nil {
 		return ErrEmptyRecord

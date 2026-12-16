@@ -10,11 +10,10 @@ import (
 	zerocsv "github.com/fikrimohammad/go-zerocsv"
 )
 
-// Date demonstrates a custom domain type implementing both FieldScanner and FieldValuer
-// for zero-allocation CSV input and output.
+// Date is a custom type that implements FieldScanner and FieldValuer.
 type Date time.Time
 
-// ScanCSV implements zerocsv.FieldScanner for zero-allocation CSV reading.
+// ScanCSV implements zerocsv.FieldScanner.
 func (d *Date) ScanCSV(field []byte) error {
 	t, err := time.Parse("2006-01-02", string(field))
 	if err != nil {
@@ -24,7 +23,7 @@ func (d *Date) ScanCSV(field []byte) error {
 	return nil
 }
 
-// AppendCSV implements zerocsv.FieldValuer for zero-allocation CSV writing.
+// AppendCSV implements zerocsv.FieldValuer.
 func (d Date) AppendCSV(dst []byte) ([]byte, error) {
 	return time.Time(d).AppendFormat(dst, "2006-01-02"), nil
 }
@@ -119,8 +118,7 @@ func zeroAllocation() {
 	fmt.Println("--- zero allocation (reused row) ---")
 	w := zerocsv.NewWriter(os.Stdout)
 
-	// Reuse a single []Column across writes to keep the hot path
-	// allocation-free.
+	// Writes do not allocate when one []Column is reused.
 	row := make([]zerocsv.Column, 3)
 	for i := 0; i < 3; i++ {
 		row[0] = zerocsv.ColumnInt(i)

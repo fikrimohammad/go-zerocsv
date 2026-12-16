@@ -12,13 +12,10 @@ import (
 	zerocsv "github.com/fikrimohammad/go-zerocsv"
 )
 
-// BenchmarkWriteScale compares zerocsv against encoding/csv at fixed row counts,
-// one write of n rows per iteration. Run with:
+// BenchmarkWriteScale compares writing n rows per iteration with encoding/csv.
+// Run with:
 //
 //	go test -bench BenchmarkWriteScale -benchmem ./benchmark
-//
-// ns/op gives per-write cost (n rows), allocs/op and B/op give the allocation
-// profile for writing n rows. Throughput is n / (ns/op).
 func BenchmarkWriteScale(b *testing.B) {
 	sizes := []int{100_000, 500_000, 1_000_000, 5_000_000}
 	for _, n := range sizes {
@@ -73,16 +70,7 @@ func writeStdlib(w io.Writer, n int) {
 	sw.Flush()
 }
 
-// --- reader scale: full pass over n rows per iteration --------------------
-//
-// go test -bench BenchmarkReadScale -benchmem ./benchmark
-//
-// Each iteration reads an entire n-row CSV from a fresh reader. ns/op is the
-// cost of one full pass, allocs/op the allocation profile for that pass, and
-// MB/s (from SetBytes) the throughput.
-
-// buildCSV returns n rows of CSV, a quarter of them quoted with a comma so the
-// scan/decode paths are exercised.
+// buildCSV returns n rows of CSV. Every fourth row starts with a quoted field.
 func buildCSV(n int) []byte {
 	buf := make([]byte, 0, n*48)
 	for i := 0; i < n; i++ {
@@ -95,6 +83,10 @@ func buildCSV(n int) []byte {
 	return buf
 }
 
+// BenchmarkReadScale compares reading n rows per iteration, with a new Reader
+// each time, with encoding/csv. Run with:
+//
+//	go test -bench BenchmarkReadScale -benchmem ./benchmark
 func BenchmarkReadScale(b *testing.B) {
 	sizes := []int{100_000, 500_000, 1_000_000, 5_000_000}
 	for _, n := range sizes {

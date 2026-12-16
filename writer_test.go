@@ -15,8 +15,6 @@ import (
 	"unsafe"
 )
 
-// --- constructors ---------------------------------------------------------
-
 func TestColumnConstructors(t *testing.T) {
 	if c := ColumnString("hi"); c.kind != ColumnKindString || c.Kind() != ColumnKindString || c.s != "hi" {
 		t.Fatalf("ColumnString: %+v", c)
@@ -83,8 +81,6 @@ func TestColumnIntegerWidths(t *testing.T) {
 		}
 	}
 }
-
-// --- basic writing --------------------------------------------------------
 
 func TestWriteBasic(t *testing.T) {
 	var buf bytes.Buffer
@@ -190,7 +186,6 @@ func TestWriteAll(t *testing.T) {
 		{ColumnString("a"), ColumnInt(1)},
 		{ColumnString("c"), ColumnFloat64(2.5)},
 	}
-	// WriteAll flushes automatically like encoding/csv
 	if err := w.WriteAll(rows); err != nil {
 		t.Fatalf("WriteAll: %v", err)
 	}
@@ -198,8 +193,6 @@ func TestWriteAll(t *testing.T) {
 		t.Fatalf("got %q, want %q", got, want)
 	}
 }
-
-// --- quoting --------------------------------------------------------------
 
 func TestWriteQuoting(t *testing.T) {
 	var buf bytes.Buffer
@@ -263,8 +256,6 @@ func TestFieldNeedsQuotes(t *testing.T) {
 	}
 }
 
-// --- delimiter / line ending ---------------------------------------------
-
 func TestWriteCustomComma(t *testing.T) {
 	var buf bytes.Buffer
 	w := NewWriter(&buf, WithDelimiter('\t'))
@@ -308,8 +299,6 @@ func TestWriteCombinedOptions(t *testing.T) {
 	}
 }
 
-// --- custom valuer --------------------------------------------------------
-
 type testFieldValuer struct {
 	text string
 }
@@ -331,8 +320,6 @@ func TestWriteFieldValuer(t *testing.T) {
 		t.Fatalf("got %q, want %q", got, want)
 	}
 }
-
-// --- error handling -------------------------------------------------------
 
 type failWriter struct{ n int }
 
@@ -378,8 +365,6 @@ func TestErrorDuringWrite(t *testing.T) {
 		t.Fatal("expected Error() to be set")
 	}
 }
-
-// --- conformance ----------------------------------------------------------
 
 func TestRoundTripAgainstEncodingCSV(t *testing.T) {
 	records := [][]string{
@@ -431,8 +416,6 @@ func TestWriteWithBufioUnderlying(t *testing.T) {
 		t.Fatalf("got %q, want %q", got, want)
 	}
 }
-
-// --- zero allocation ------------------------------------------------------
 
 func TestWriteZeroAllocs(t *testing.T) {
 	stringCols := []Column{ColumnString("alpha"), ColumnString("beta"), ColumnString("gamma")}
@@ -494,8 +477,6 @@ func TestFirstWriteZeroAllocs(t *testing.T) {
 	}
 }
 
-// --- fuzzing --------------------------------------------------------------
-
 // FuzzWriterConformance verifies that writing arbitrary string fields produces
 // byte-identical output to encoding/csv.
 func FuzzWriterConformance(f *testing.F) {
@@ -528,8 +509,6 @@ func FuzzWriterConformance(f *testing.F) {
 		}
 	})
 }
-
-// --- fields per record -----------------------------------------------------
 
 func TestWriteFieldsPerRecordExact(t *testing.T) {
 	var buf bytes.Buffer
@@ -565,7 +544,7 @@ func TestWriteFieldsPerRecordMismatch(t *testing.T) {
 	if got, want := buf.String(), "a,b\nx,y,z\n"; got != want {
 		t.Fatalf("got %q, want %q", got, want)
 	}
-	// ErrFieldCount is non-fatal: Error() is not poisoned.
+	// Error() stays nil after ErrFieldCount.
 	if err := w.Error(); err != nil {
 		t.Fatalf("Error() = %v after ErrFieldCount, want nil", err)
 	}
@@ -787,19 +766,19 @@ func TestWriterMaxBufferSizeEnforcement(t *testing.T) {
 	var buf bytes.Buffer
 	w := NewWriter(&buf, WithMaxBufferSize(50))
 
-	// Record 1: 40 bytes (fits within 50 bytes)
+	// This record fits into 50 bytes.
 	cols1 := []Column{ColumnString(strings.Repeat("a", 38)), ColumnString("b")}
 	if err := w.Write(cols1...); err != nil {
 		t.Fatalf("Write(cols1): %v", err)
 	}
 
-	// Record 2: 60 bytes (exceeds 50 bytes) -> must fail with ErrRecordTooLarge
+	// This record does not fit into 50 bytes.
 	cols2 := []Column{ColumnString(strings.Repeat("x", 58)), ColumnString("y")}
 	if err := w.Write(cols2...); !errors.Is(err, ErrRecordTooLarge) {
 		t.Fatalf("Write(cols2) error = %v, want ErrRecordTooLarge", err)
 	}
 
-	// Sticky error behavior
+	// Every later call returns the error.
 	if err := w.Error(); !errors.Is(err, ErrRecordTooLarge) {
 		t.Fatalf("Error() = %v, want ErrRecordTooLarge", err)
 	}
@@ -810,13 +789,11 @@ func TestWriterMaxBufferSizeEnforcement(t *testing.T) {
 		t.Fatalf("Write after error = %v, want ErrRecordTooLarge", err)
 	}
 
-	// Output buffer should only contain record 1, uncorrupted
+	// The output contains only the first record.
 	if got, want := buf.String(), strings.Repeat("a", 38)+",b\n"; got != want {
 		t.Fatalf("buffered content mismatch: got %q, want %q", got, want)
 	}
 }
-
-// --- typed columns containing the delimiter --------------------------------
 
 // typedColumns returns columns of every numeric and bool kind, with the text
 // that encoding/csv should be given for each.
@@ -893,8 +870,6 @@ func TestWriteTypedColumnsSizeLimit(t *testing.T) {
 		}
 	}
 }
-
-// --- custom columns --------------------------------------------------------
 
 // valuerFunc adapts a function to FieldValuer.
 type valuerFunc func(dst []byte) ([]byte, error)
@@ -976,8 +951,7 @@ func TestWriteQuotedAndCustomZeroAllocs(t *testing.T) {
 	rows := map[string][]Column{
 		"typed":  {ColumnInt(-512), ColumnUint(111), ColumnFloat64(-3.14), ColumnFloat32(1.5), ColumnBool(true)},
 		"custom": {ColumnValuer(v), ColumnInt(-5), ColumnValuer(v)},
-		// Needs more room than its final text, which must not cost an
-		// allocation on every record.
+		// Uses more memory than its final text needs.
 		"trimmed custom": {ColumnValuer(trimmed), ColumnInt(1), ColumnValuer(trimmed)},
 	}
 	for name, row := range rows {

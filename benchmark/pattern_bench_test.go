@@ -129,8 +129,8 @@ func BenchmarkWriterPattern1000(b *testing.B) {
 	}
 }
 
-// The tests below measure one whole pattern per run: AllocsPerRun rounds its
-// average down, which would hide an allocation made only for the largest row.
+// The tests below measure one whole pattern per run, because AllocsPerRun
+// rounds its average down.
 
 func TestZeroAllocsPerRecordDuringStreaming(t *testing.T) {
 	for _, p := range rowPatterns {
