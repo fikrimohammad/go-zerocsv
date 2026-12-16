@@ -443,15 +443,17 @@ func TestWriteZeroAllocs(t *testing.T) {
 	tests := []struct {
 		name string
 		cols []Column
+		opts []Option
 	}{
-		{"strings", stringCols},
-		{"mixed", mixedCols},
-		{"bytes", bytesCols},
-		{"valuer", valuerCols},
+		{"strings", stringCols, nil},
+		{"mixed", mixedCols, nil},
+		{"bytes", bytesCols, nil},
+		{"valuer", valuerCols, nil},
+		{"fields per record", stringCols, []Option{WithFieldsPerRecord(3)}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			w := NewWriter(io.Discard)
+			w := NewWriter(io.Discard, tc.opts...)
 			if got := testing.AllocsPerRun(1000, func() {
 				if err := w.Write(tc.cols...); err != nil {
 					t.Fatalf("Write: %v", err)
@@ -649,18 +651,6 @@ func TestWriteAllFieldsPerRecord(t *testing.T) {
 	}
 	if got, want := buf.String(), "a,b\nc\n"; got != want {
 		t.Fatalf("got %q, want %q", got, want)
-	}
-}
-
-func TestWriteFieldsPerRecordZeroAllocs(t *testing.T) {
-	cols := []Column{ColumnString("a"), ColumnString("b"), ColumnString("c")}
-	w := NewWriter(io.Discard, WithFieldsPerRecord(3))
-	if got := testing.AllocsPerRun(1000, func() {
-		if err := w.Write(cols...); err != nil {
-			t.Fatalf("Write: %v", err)
-		}
-	}); got != 0 {
-		t.Fatalf("Write allocated %v times per run, want 0", got)
 	}
 }
 
@@ -980,9 +970,15 @@ func TestWriteValuerCalledOnce(t *testing.T) {
 func TestWriteQuotedAndCustomZeroAllocs(t *testing.T) {
 	long := strings.Repeat("v", 200)
 	v := valuerFunc(func(dst []byte) ([]byte, error) { return append(dst, long...), nil })
+	trimmed := valuerFunc(func(dst []byte) ([]byte, error) {
+		return bytes.TrimRight(strconv.AppendFloat(dst, 1.5, 'f', 20, 64), "0"), nil
+	})
 	rows := map[string][]Column{
 		"typed":  {ColumnInt(-512), ColumnUint(111), ColumnFloat64(-3.14), ColumnFloat32(1.5), ColumnBool(true)},
 		"custom": {ColumnValuer(v), ColumnInt(-5), ColumnValuer(v)},
+		// Needs more room than its final text, which must not cost an
+		// allocation on every record.
+		"trimmed custom": {ColumnValuer(trimmed), ColumnInt(1), ColumnValuer(trimmed)},
 	}
 	for name, row := range rows {
 		for _, delim := range []byte{',', '-', '.', '1', 'e'} {
@@ -1001,29 +997,6 @@ func TestWriteQuotedAndCustomZeroAllocs(t *testing.T) {
 				}
 			}
 		}
-	}
-}
-
-// TestWriteTrimmingValuerZeroAllocs covers valuers that need more room than
-// their final text, which must not cost an allocation on every record.
-func TestWriteTrimmingValuerZeroAllocs(t *testing.T) {
-	trimmed := valuerFunc(func(dst []byte) ([]byte, error) {
-		return bytes.TrimRight(strconv.AppendFloat(dst, 1.5, 'f', 20, 64), "0"), nil
-	})
-	row := []Column{ColumnValuer(trimmed), ColumnInt(1), ColumnValuer(trimmed)}
-	w := NewWriter(io.Discard)
-	for i := 0; i < 3; i++ { // warm up the buffers
-		if err := w.Write(row...); err != nil {
-			t.Fatal(err)
-		}
-	}
-	allocs := testing.AllocsPerRun(1000, func() {
-		if err := w.Write(row...); err != nil {
-			t.Fatal(err)
-		}
-	})
-	if allocs != 0 {
-		t.Errorf("got %v allocs per record, want 0", allocs)
 	}
 }
 
