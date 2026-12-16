@@ -382,6 +382,9 @@ func FuzzRecordsConformance(f *testing.F) {
 		for _, rec := range records {
 			rows = append(rows, rec.Strings())
 		}
-		checkStdlibParity(t, data, false, rows, err)
+		want, wantErr := readAllStdlib(string(data))
+		if errorCategory(err) != errorCategory(wantErr) || !reflect.DeepEqual(rows, want) {
+			t.Fatalf("input %q: got %q, %v, want %q, %v", data, rows, err, want, wantErr)
+		}
 	})
 }
