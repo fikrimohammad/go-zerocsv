@@ -15,16 +15,14 @@ var benchNames = []string{"alpha", "beta", "gamma", "delta", "epsilon"}
 
 // --- apples-to-apples: pure strings --------------------------------------
 
-var benchStrings = []string{"alpha", "beta", "gamma", "delta", "epsilon"}
-
 func BenchmarkWriteStrings(b *testing.B) {
 	w := zerocsv.NewWriter(io.Discard)
 	cols := []zerocsv.Column{
-		zerocsv.ColumnString(benchStrings[0]),
-		zerocsv.ColumnString(benchStrings[1]),
-		zerocsv.ColumnString(benchStrings[2]),
-		zerocsv.ColumnString(benchStrings[3]),
-		zerocsv.ColumnString(benchStrings[4]),
+		zerocsv.ColumnString(benchNames[0]),
+		zerocsv.ColumnString(benchNames[1]),
+		zerocsv.ColumnString(benchNames[2]),
+		zerocsv.ColumnString(benchNames[3]),
+		zerocsv.ColumnString(benchNames[4]),
 	}
 	b.ReportAllocs()
 	b.ResetTimer()
@@ -40,7 +38,7 @@ func BenchmarkWriteStringsStdlib(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		if err := w.Write(benchStrings); err != nil {
+		if err := w.Write(benchNames); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -153,46 +151,28 @@ func BenchmarkRead(b *testing.B) {
 	}
 }
 
-func BenchmarkReadStdlib(b *testing.B) {
-	r := csv.NewReader(strings.NewReader(benchCSV))
-	r.FieldsPerRecord = -1
-	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		rec, err := r.Read()
-		if err == io.EOF {
-			r = csv.NewReader(strings.NewReader(benchCSV))
-			r.FieldsPerRecord = -1
-			rec, err = r.Read()
-		}
-		if err != nil {
-			b.Fatal(err)
-		}
-		for j := range rec {
-			_ = rec[j]
-		}
-	}
-}
+func BenchmarkReadStdlib(b *testing.B) { benchmarkReadStdlib(b, false) }
 
-func BenchmarkReadStdlibReuseRecord(b *testing.B) {
-	r := csv.NewReader(strings.NewReader(benchCSV))
-	r.FieldsPerRecord = -1
-	r.ReuseRecord = true
+func BenchmarkReadStdlibReuseRecord(b *testing.B) { benchmarkReadStdlib(b, true) }
+
+func benchmarkReadStdlib(b *testing.B, reuse bool) {
+	newReader := func() *csv.Reader {
+		r := csv.NewReader(strings.NewReader(benchCSV))
+		r.FieldsPerRecord = -1
+		r.ReuseRecord = reuse
+		return r
+	}
+	r := newReader()
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		rec, err := r.Read()
+		_, err := r.Read()
 		if err == io.EOF {
-			r = csv.NewReader(strings.NewReader(benchCSV))
-			r.FieldsPerRecord = -1
-			r.ReuseRecord = true
-			rec, err = r.Read()
+			r = newReader()
+			_, err = r.Read()
 		}
 		if err != nil {
 			b.Fatal(err)
-		}
-		for j := range rec {
-			_ = rec[j]
 		}
 	}
 }
