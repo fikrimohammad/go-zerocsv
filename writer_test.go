@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"math"
+	"math/rand"
 	"runtime"
 	"strconv"
 	"strings"
@@ -822,5 +823,243 @@ func TestWriterMaxBufferSizeEnforcement(t *testing.T) {
 	// Output buffer should only contain record 1, uncorrupted
 	if got, want := buf.String(), strings.Repeat("a", 38)+",b\n"; got != want {
 		t.Fatalf("buffered content mismatch: got %q, want %q", got, want)
+	}
+}
+
+// --- typed columns containing the delimiter --------------------------------
+
+// typedColumns returns columns of every numeric and bool kind, with the text
+// that encoding/csv should be given for each.
+func typedColumns(rng *rand.Rand) ([]Column, []string) {
+	i := int64(rng.Uint64()) >> uint(rng.Intn(64))
+	u := rng.Uint64() >> uint(rng.Intn(64))
+	f := math.Float64frombits(rng.Uint64()) // includes tiny and huge values
+	switch rng.Intn(10) {
+	case 0:
+		f = math.NaN()
+	case 1:
+		f = math.Inf(1)
+	case 2:
+		f = math.Inf(-1)
+	}
+	f32 := float32(rng.NormFloat64())
+	return []Column{
+			ColumnInt64(i), ColumnUint64(u), ColumnFloat64(f), ColumnFloat32(f32), ColumnBool(true), ColumnBool(false),
+		}, []string{
+			strconv.FormatInt(i, 10), strconv.FormatUint(u, 10),
+			strconv.FormatFloat(f, 'f', -1, 64), strconv.FormatFloat(float64(f32), 'f', -1, 32),
+			"true", "false",
+		}
+}
+
+func TestWriteTypedColumnsParity(t *testing.T) {
+	rng := rand.New(rand.NewSource(1))
+	for d := 0; d < 256; d++ {
+		delim := byte(d)
+		if !validDelim(delim) {
+			continue
+		}
+		for n := 0; n < 100; n++ {
+			cols, text := typedColumns(rng)
+
+			var got, want bytes.Buffer
+			w := NewWriter(&got, WithDelimiter(delim), WithMaxBufferSize(1<<20))
+			if err := w.Write(cols...); err != nil {
+				t.Fatalf("delimiter %q: Write() = %v", delim, err)
+			}
+			if err := w.Flush(); err != nil {
+				t.Fatalf("delimiter %q: Flush() = %v", delim, err)
+			}
+			std := csv.NewWriter(&want)
+			std.Comma = rune(delim)
+			if err := std.Write(text); err != nil {
+				t.Fatal(err)
+			}
+			std.Flush()
+			if got.String() != want.String() {
+				t.Fatalf("delimiter %q: got %q, want %q", delim, got.String(), want.String())
+			}
+
+			if size := w.recordSize(cols); size != got.Len() {
+				t.Fatalf("delimiter %q: recordSize() = %d, want %d for %q", delim, size, got.Len(), got.String())
+			}
+		}
+	}
+}
+
+func TestWriteTypedColumnsSizeLimit(t *testing.T) {
+	const want = "\"-5\"-7\n" // 7 bytes
+	for _, limit := range []int{6, 7} {
+		var buf bytes.Buffer
+		w := NewWriter(&buf, WithDelimiter('-'), WithMaxBufferSize(limit))
+		err := w.Write(ColumnInt(-5), ColumnInt(7))
+		_ = w.Flush()
+		if limit < len(want) {
+			if err != ErrRecordTooLarge || buf.Len() != 0 {
+				t.Errorf("limit %d: got %q, %v, want no output and %v", limit, buf.String(), err, ErrRecordTooLarge)
+			}
+		} else if err != nil || buf.String() != want {
+			t.Errorf("limit %d: got %q, %v, want %q", limit, buf.String(), err, want)
+		}
+	}
+}
+
+// --- custom columns --------------------------------------------------------
+
+// valuerFunc adapts a function to FieldValuer.
+type valuerFunc func(dst []byte) ([]byte, error)
+
+func (f valuerFunc) AppendCSV(dst []byte) ([]byte, error) { return f(dst) }
+
+func TestWriteFailedValuerWritesNothing(t *testing.T) {
+	errValuer := errors.New("valuer failed")
+	ok := valuerFunc(func(dst []byte) ([]byte, error) { return append(dst, "ok"...), nil })
+	fail := valuerFunc(func(dst []byte) ([]byte, error) { return append(dst, "partial"...), errValuer })
+
+	for _, opts := range [][]Option{nil, {WithMaxBufferSize(4096)}} {
+		var buf bytes.Buffer
+		w := NewWriter(&buf, opts...)
+		if err := w.Write(ColumnString("ok"), ColumnInt(1)); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Write(ColumnString("half"), ColumnValuer(ok), ColumnValuer(fail)); err != errValuer {
+			t.Errorf("%d options: Write() = %v, want %v", len(opts), err, errValuer)
+		}
+		if err := w.Flush(); err != errValuer {
+			t.Errorf("%d options: Flush() = %v, want %v", len(opts), err, errValuer)
+		}
+		if got, want := buf.String(), "ok,1\n"; got != want {
+			t.Errorf("%d options: got %q, want %q", len(opts), got, want)
+		}
+	}
+}
+
+func TestWriteValuerOwnSlice(t *testing.T) {
+	own := []byte("original")
+	cached := valuerFunc(func([]byte) ([]byte, error) { return own, nil })
+	appended := valuerFunc(func(dst []byte) ([]byte, error) {
+		if len(dst) != 0 {
+			t.Errorf("AppendCSV got dst of length %d, want 0", len(dst))
+		}
+		return append(dst, "a,b"...), nil
+	})
+
+	var buf bytes.Buffer
+	w := NewWriter(&buf)
+	want := ""
+	for i := 0; i < 3; i++ {
+		if err := w.Write(ColumnValuer(cached), ColumnInt(12345), ColumnValuer(nil), ColumnValuer(appended)); err != nil {
+			t.Fatal(err)
+		}
+		want += "original,12345,,\"a,b\"\n"
+	}
+	if err := w.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if got := buf.String(); got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+	if string(own) != "original" {
+		t.Errorf("the valuer's slice was changed to %q", own)
+	}
+}
+
+func TestWriteValuerCalledOnce(t *testing.T) {
+	for _, opts := range [][]Option{nil, {WithMaxBufferSize(4096)}} {
+		calls := 0
+		v := valuerFunc(func(dst []byte) ([]byte, error) { calls++; return append(dst, 'x'), nil })
+		if err := NewWriter(io.Discard, opts...).Write(ColumnValuer(v)); err != nil {
+			t.Fatal(err)
+		}
+		if calls != 1 {
+			t.Errorf("%d options: AppendCSV called %d times, want 1", len(opts), calls)
+		}
+	}
+}
+
+func TestWriteQuotedAndCustomZeroAllocs(t *testing.T) {
+	long := strings.Repeat("v", 200)
+	v := valuerFunc(func(dst []byte) ([]byte, error) { return append(dst, long...), nil })
+	rows := map[string][]Column{
+		"typed":  {ColumnInt(-512), ColumnUint(111), ColumnFloat64(-3.14), ColumnFloat32(1.5), ColumnBool(true)},
+		"custom": {ColumnValuer(v), ColumnInt(-5), ColumnValuer(v)},
+	}
+	for name, row := range rows {
+		for _, delim := range []byte{',', '-', '.', '1', 'e'} {
+			for _, limit := range []int{0, 4096} {
+				w := NewWriter(io.Discard, WithDelimiter(delim), WithMaxBufferSize(limit))
+				if err := w.Write(row...); err != nil { // warm up the buffers
+					t.Fatal(err)
+				}
+				allocs := testing.AllocsPerRun(1000, func() {
+					if err := w.Write(row...); err != nil {
+						t.Fatal(err)
+					}
+				})
+				if allocs != 0 {
+					t.Errorf("%s columns, delimiter %q, limit %d: %v allocs per record, want 0", name, delim, limit, allocs)
+				}
+			}
+		}
+	}
+}
+
+// TestWriteTrimmingValuerZeroAllocs covers valuers that need more room than
+// their final text, which must not cost an allocation on every record.
+func TestWriteTrimmingValuerZeroAllocs(t *testing.T) {
+	trimmed := valuerFunc(func(dst []byte) ([]byte, error) {
+		return bytes.TrimRight(strconv.AppendFloat(dst, 1.5, 'f', 20, 64), "0"), nil
+	})
+	row := []Column{ColumnValuer(trimmed), ColumnInt(1), ColumnValuer(trimmed)}
+	w := NewWriter(io.Discard)
+	for i := 0; i < 3; i++ { // warm up the buffers
+		if err := w.Write(row...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	allocs := testing.AllocsPerRun(1000, func() {
+		if err := w.Write(row...); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if allocs != 0 {
+		t.Errorf("got %v allocs per record, want 0", allocs)
+	}
+}
+
+// TestWriteValuerLargeCapacity checks that a small slice of a large one does
+// not make the Writer allocate a buffer of the large size.
+func TestWriteValuerLargeCapacity(t *testing.T) {
+	large := make([]byte, 1<<20)
+	v := valuerFunc(func([]byte) ([]byte, error) { return large[:4], nil })
+	w := NewWriter(io.Discard)
+	if err := w.Write(ColumnValuer(v)); err != nil {
+		t.Fatal(err)
+	}
+	if got := cap(w.valuerBuf); got > 2*maxValuerRoom {
+		t.Errorf("valuer buffer has capacity %d for 4 bytes of text", got)
+	}
+}
+
+func TestWriteValuersStopAtSizeLimit(t *testing.T) {
+	calls := 0
+	v := valuerFunc(func(dst []byte) ([]byte, error) {
+		calls++
+		return append(dst, make([]byte, 1000)...), nil
+	})
+	cols := make([]Column, 50)
+	for i := range cols {
+		cols[i] = ColumnValuer(v)
+	}
+	var buf bytes.Buffer
+	w := NewWriter(&buf, WithMaxBufferSize(1500))
+	if err := w.Write(cols...); err != ErrRecordTooLarge {
+		t.Errorf("Write() = %v, want %v", err, ErrRecordTooLarge)
+	}
+	if calls != 2 {
+		t.Errorf("formatted %d columns, want to stop at the 2nd, which exceeds the limit", calls)
+	}
+	if _ = w.Flush(); buf.Len() != 0 {
+		t.Errorf("wrote %d bytes for a rejected record", buf.Len())
 	}
 }

@@ -5,9 +5,12 @@ import (
 	"encoding/csv"
 	"errors"
 	"io"
+	"math/rand"
 	"reflect"
 	"strings"
 	"testing"
+	"testing/iotest"
+	"time"
 )
 
 func readAllZerocsv(t *testing.T, input string, opts ...Option) ([][]string, error) {
@@ -1045,5 +1048,188 @@ func TestReaderUTF8AndEmojiContent(t *testing.T) {
 	}
 	if id != 4 || name != "David" || text != "Multi-line\n🌟 Sparkle" || emoji != "✨" {
 		t.Fatalf("row 4: got (%d, %q, %q, %q)", id, name, text, emoji)
+	}
+}
+
+// --- chunked input and read errors -----------------------------------------
+
+func TestReadLargeRecordInSmallChunks(t *testing.T) {
+	const size = 8 << 20
+	in := `"` + strings.Repeat("x", size) + "\",b\n"
+	r := NewReader(&chunkedReader{data: []byte(in), step: 1400})
+
+	start := time.Now()
+	rec, err := r.Read()
+	if err != nil {
+		t.Fatalf("Read() err = %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Errorf("Read() took %v, want under 5s: parse time is not linear", elapsed)
+	}
+	if rec.Len() != 2 || len(rec.fields[0]) != size || string(rec.fields[1]) != "b" {
+		t.Errorf("got %d fields, first of %d bytes", rec.Len(), len(rec.fields[0]))
+	}
+}
+
+// errorCategory maps the errors of both libraries to comparable values.
+func errorCategory(err error) string {
+	switch {
+	case err == nil:
+		return ""
+	case errors.Is(err, io.EOF):
+		return "EOF"
+	case errors.Is(err, ErrBareQuote), errors.Is(err, csv.ErrBareQuote):
+		return "bare quote"
+	case errors.Is(err, ErrQuote), errors.Is(err, csv.ErrQuote):
+		return "quote"
+	}
+	return err.Error()
+}
+
+// TestReadChunkingParity compares random input against encoding/csv while
+// varying how the input is split, so that scans are suspended at every kind of
+// byte and resumed after the buffer has moved or grown.
+func TestReadChunkingParity(t *testing.T) {
+	sources := []struct {
+		name string
+		wrap func(io.Reader) io.Reader
+	}{
+		{"whole", func(r io.Reader) io.Reader { return r }},
+		{"one byte, separate EOF", iotest.OneByteReader},
+		{"one byte, EOF with data", func(r io.Reader) io.Reader { return iotest.DataErrReader(iotest.OneByteReader(r)) }},
+		{"half reads", iotest.HalfReader},
+	}
+	tokens := []string{",", ",", "x", "yy", `"`, `"`, "\n", "\r", "\r\n"}
+	rng := rand.New(rand.NewSource(1))
+
+	for i := 0; i < 20000; i++ {
+		var sb strings.Builder
+		for n := rng.Intn(14); n >= 0; n-- {
+			sb.WriteString(tokens[rng.Intn(len(tokens))])
+		}
+		in, bufSize := sb.String(), 1+rng.Intn(8)
+		for _, lazy := range []bool{false, true} {
+			for _, src := range sources {
+				std := csv.NewReader(strings.NewReader(in))
+				std.FieldsPerRecord = -1
+				std.LazyQuotes = lazy
+				opts := []Option{WithFieldsPerRecord(-1), WithBufferSize(bufSize)}
+				if lazy {
+					opts = append(opts, WithLazyQuotes())
+				}
+				r := NewReader(src.wrap(strings.NewReader(in)), opts...)
+				for {
+					want, wantErr := std.Read()
+					rec, err := r.Read()
+					if errorCategory(err) != errorCategory(wantErr) {
+						t.Fatalf("%s, lazy=%v, buffer %d, input %q: got err %v, want %v", src.name, lazy, bufSize, in, err, wantErr)
+					}
+					if err != nil {
+						break
+					}
+					if got := rec.Strings(); !reflect.DeepEqual(got, want) {
+						t.Fatalf("%s, lazy=%v, buffer %d, input %q: got %q, want %q", src.name, lazy, bufSize, in, got, want)
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestReadErrorWithData(t *testing.T) {
+	errRead := errors.New("read failed")
+	tests := []struct {
+		name, input string
+		want        [][]string
+	}{
+		{"complete records", "a,b\nc,d\n", [][]string{{"a", "b"}, {"c", "d"}}},
+		{"incomplete final record", "a,b\nc,", [][]string{{"a", "b"}}},
+		{"incomplete quoted field", "a,b\n\"c\nd", [][]string{{"a", "b"}}},
+		{"no complete record", "a,b", nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// DataErrReader delivers the error together with the last data.
+			src := iotest.DataErrReader(io.MultiReader(strings.NewReader(tt.input), iotest.ErrReader(errRead)))
+			r := NewReader(src)
+			for i, want := range tt.want {
+				rec, err := r.Read()
+				if err != nil {
+					t.Fatalf("record %d: err = %v", i, err)
+				}
+				if got := rec.Strings(); !reflect.DeepEqual(got, want) {
+					t.Errorf("record %d: got %q, want %q", i, got, want)
+				}
+				if err := r.Error(); err != nil {
+					t.Errorf("Error() after record %d = %v, want nil", i, err)
+				}
+			}
+			for i := 0; i < 2; i++ {
+				if rec, err := r.Read(); err != errRead || rec.Len() != 0 {
+					t.Errorf("Read() after the data = %q, %v, want no record and %v", rec.Strings(), err, errRead)
+				}
+			}
+			if err := r.Error(); err != errRead {
+				t.Errorf("Error() = %v, want %v", err, errRead)
+			}
+		})
+	}
+}
+
+// emptyReadsReader returns n empty reads before each byte of data.
+type emptyReadsReader struct {
+	r    io.Reader
+	n, i int
+}
+
+func (e *emptyReadsReader) Read(p []byte) (int, error) {
+	if e.i < e.n {
+		e.i++
+		return 0, nil
+	}
+	e.i = 0
+	return e.r.Read(p[:1])
+}
+
+func TestReadToleratesEmptyReads(t *testing.T) {
+	want := [][]string{{"a", "b"}, {"c", "d"}}
+	for _, n := range []int{1, 99} {
+		got, err := readRecords(NewReader(&emptyReadsReader{r: strings.NewReader("a,b\nc,d\n"), n: n}))
+		if err != nil || !reflect.DeepEqual(got, want) {
+			t.Errorf("%d empty reads: got %q, %v, want %q", n, got, err, want)
+		}
+	}
+	if _, err := NewReader(&emptyReadsReader{r: strings.NewReader("a\n"), n: 100}).Read(); err != io.ErrNoProgress {
+		t.Errorf("100 empty reads: err = %v, want %v", err, io.ErrNoProgress)
+	}
+}
+
+func readRecords(r *Reader) ([][]string, error) {
+	var out [][]string
+	for {
+		rec, err := r.Read()
+		if err == io.EOF {
+			return out, nil
+		}
+		if err != nil {
+			return out, err
+		}
+		out = append(out, rec.Strings())
+	}
+}
+
+func TestReadSplitRecordsZeroAllocs(t *testing.T) {
+	in := strings.Repeat(`"`+strings.Repeat("k", 900)+"\",2,3\n", 3000)
+	r := NewReader(&chunkedReader{data: []byte(in), step: 100})
+	if _, err := r.Read(); err != nil { // warm up the buffers
+		t.Fatal(err)
+	}
+	allocs := testing.AllocsPerRun(2000, func() {
+		if _, err := r.Read(); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if allocs != 0 {
+		t.Errorf("got %v allocs per record, want 0", allocs)
 	}
 }
