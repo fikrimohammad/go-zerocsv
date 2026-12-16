@@ -17,9 +17,11 @@ var (
 	ErrRecordTooLarge = errors.New("zerocsv: record larger than the maximum buffer size")
 
 	// ErrBareQuote is returned when a bare '"' appears in a non-quoted field.
+	// It is non-fatal, like encoding/csv: reading can continue with the next line.
 	ErrBareQuote = errors.New("bare \" in non-quoted field")
 
 	// ErrQuote is returned for an extraneous or missing '"' in a quoted field.
+	// It is non-fatal, like encoding/csv: reading can continue with the next line.
 	ErrQuote = errors.New("extraneous or missing \" in quoted-field")
 
 	// ErrFieldCount is returned by Read or Write when a record's field count does

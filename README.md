@@ -358,8 +358,10 @@ go-zerocsv intentionally makes trade-offs to achieve zero allocations:
 - **CRLF applies to record endings only**: With `WithCRLF()`, line breaks inside fields
   are written unchanged. `encoding/csv` rewrites `\n` inside a field as `\r\n` and
   deletes a lone `\r`.
-- **Non-resumable parse errors**: Once a fatal parse error occurs, `Read` and `ReadAll`
-  continue returning it. (Field-count mismatches are non-fatal, matching `encoding/csv`).
+- **Bad rows are skipped one line at a time**: After `ErrBareQuote` or `ErrQuote`, the
+  next `Read` continues on the following line, like `encoding/csv`. A misplaced quote
+  can hide where a row really ends, so stop at the first error if partial data is not
+  acceptable.
 
 ## Roadmap
 

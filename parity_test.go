@@ -34,6 +34,7 @@ package zerocsv
 
 import (
 	"bytes"
+	"encoding/csv"
 	"errors"
 	"io"
 	"reflect"
@@ -455,13 +456,13 @@ func TestParityReader(t *testing.T) {
 				t.Skip(reason)
 			}
 			for _, src := range sources {
-				testParityRead(t, tt, src.name, src.wrap(strings.NewReader(parityMarkers.Replace(tt.Input))))
+				testParityRead(t, tt, src.name, src.wrap)
 			}
 		})
 	}
 }
 
-func testParityRead(t *testing.T, tt *parityReadTest, source string, in io.Reader) {
+func testParityRead(t *testing.T, tt *parityReadTest, source string, wrap func(io.Reader) io.Reader) {
 	t.Helper()
 	fields := -1
 	if tt.UseFieldsPerRecord {
@@ -475,7 +476,23 @@ func testParityRead(t *testing.T, tt *parityReadTest, source string, in io.Reade
 		opts = append(opts, WithLazyQuotes())
 	}
 
-	r := NewReader(in, opts...)
+	input := parityMarkers.Replace(tt.Input)
+
+	// The table ends at the first quote error. What follows it is compared
+	// with encoding/csv itself. An invalid delimiter has nothing after it.
+	if tt.Comma == 0 || validDelim(byte(tt.Comma)) {
+		std := csv.NewReader(strings.NewReader(input))
+		std.FieldsPerRecord = fields
+		std.LazyQuotes = tt.LazyQuotes
+		if tt.Comma != 0 {
+			std.Comma = tt.Comma
+		}
+		if err := compareReaders(NewReader(wrap(strings.NewReader(input)), opts...), std, len(input)); err != nil {
+			t.Errorf("%s: compared with encoding/csv: %v", source, err)
+		}
+	}
+
+	r := NewReader(wrap(strings.NewReader(input)), opts...)
 	for i := 0; ; i++ {
 		var want error
 		if i < len(tt.Errors) && tt.Errors[i] != nil {

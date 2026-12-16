@@ -86,6 +86,9 @@ func WithLazyQuotes() Option {
 // Like encoding/csv, ErrFieldCount is non-fatal: the mismatched record is
 // still returned (Reader) or written (Writer), and reading or writing may
 // continue.
+//
+// If n is 0, a row with a bad quote does not set the count. This differs from
+// encoding/csv, which then expects as many fields as came before the quote.
 func WithFieldsPerRecord(n int) Option {
 	return func(o *options) {
 		o.fieldsPerRecord = n
