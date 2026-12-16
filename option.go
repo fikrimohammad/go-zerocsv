@@ -56,6 +56,9 @@ func WithDelimiter(d byte) Option {
 }
 
 // WithCRLF makes the Writer end each record with "\r\n" instead of "\n".
+// Line breaks inside fields are written unchanged. This differs from
+// encoding/csv, which rewrites "\n" inside a field as "\r\n" and deletes a
+// lone "\r".
 func WithCRLF() Option {
 	return func(o *options) {
 		o.useCRLF = true

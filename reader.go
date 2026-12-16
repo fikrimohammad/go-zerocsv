@@ -26,7 +26,10 @@ type Reader struct {
 	end   int    // number of valid bytes in buf
 	eof   bool
 
-	err        error       // sticky configuration error
+	suspended scanState // where scan continues once more data has arrived
+	readErr   error     // read error that arrived with data; see fill
+
+	err        error       // sticky error
 	rec        rawRecord   // reused record wrapper
 	fields     [][]byte    // reused field views
 	fieldSpans []fieldSpan // field boundaries recorded by scan, consumed by decode
@@ -40,6 +43,22 @@ type fieldSpan struct {
 	end    int
 	closed bool
 }
+
+// scanState is the position of a scan that ran out of data. Resuming from it,
+// rather than from the start of the record, keeps parse time linear in the
+// record size. The offsets are into buf, so fill adjusts them when it moves
+// the data.
+type scanState struct {
+	active     bool
+	pos        int // first byte whose meaning is not yet decided
+	fieldStart int
+	closedAt   int
+	inQuotes   bool
+}
+
+// maxEmptyReads is the number of consecutive reads without data or error
+// after which the Reader gives up, the same limit as package bufio.
+const maxEmptyReads = 100
 
 // rawRecord is an unexported parsed CSV record backing Reader.next.
 type rawRecord struct {
@@ -104,6 +123,10 @@ func (r *Reader) next() (*rawRecord, error) {
 		}
 		if r.eof {
 			return nil, io.EOF
+		}
+		if r.readErr != nil {
+			r.err = r.readErr
+			return nil, r.err
 		}
 		if err := r.fill(); err != nil {
 			r.err = err
@@ -197,21 +220,33 @@ func (r *Reader) FieldsPerRecord() int {
 // boundary of each field into r.fieldSpans as it goes. It returns the index
 // of the line terminator, the terminator length (1 or 2 for CRLF), and
 // whether a complete record was found. A (false, nil) result means the record
-// spans the current buffer and more data is needed; when eof is set it means
-// no data remains and Read returns io.EOF.
+// spans the current buffer and more data is needed, in which case the next
+// call continues where this one stopped; when eof is set it means no data
+// remains and Read returns io.EOF.
 func (r *Reader) scan() (recEnd, nlLen int, complete bool, err error) {
-	r.fieldSpans = r.fieldSpans[:0]
 	pos := r.start
 	fieldStart := r.start
 	inQuotes := false
 	closedAt := -1 // position of the current field's closing quote, if closed
+	if r.suspended.active {
+		pos, fieldStart = r.suspended.pos, r.suspended.fieldStart
+		inQuotes, closedAt = r.suspended.inQuotes, r.suspended.closedAt
+		r.suspended.active = false
+	} else {
+		r.fieldSpans = r.fieldSpans[:0]
+	}
 
 	for pos < r.end {
 		c := r.buf[pos]
 
 		if inQuotes {
 			if c != '"' {
-				if c == '\r' && pos+1 == r.end && r.eof {
+				if c == '\r' && pos+1 == r.end {
+					if !r.eof {
+						// Only the next read tells whether this is the end of
+						// input, so it must not be skipped yet.
+						return r.suspend(pos, fieldStart, closedAt, inQuotes)
+					}
 					// Trailing '\r' at EOF is a stripped terminator, even
 					// inside quotes, matching the standard library.
 					if r.lazyQuotes {
@@ -255,7 +290,7 @@ func (r *Reader) scan() (recEnd, nlLen int, complete bool, err error) {
 						pos++
 						continue
 					}
-					return 0, 0, false, nil // need more data
+					return r.suspend(pos, fieldStart, closedAt, inQuotes)
 				default:
 					if r.lazyQuotes {
 						pos++ // literal quote, field stays quoted
@@ -272,7 +307,7 @@ func (r *Reader) scan() (recEnd, nlLen int, complete bool, err error) {
 				pos++
 				continue
 			}
-			return 0, 0, false, nil // need more data
+			return r.suspend(pos, fieldStart, closedAt, inQuotes)
 		}
 
 		switch c {
@@ -307,7 +342,7 @@ func (r *Reader) scan() (recEnd, nlLen int, complete bool, err error) {
 			if r.eof {
 				return r.recordField(pos, 1, fieldStart, pos, closedAt == pos-1)
 			}
-			return 0, 0, false, nil // need more data
+			return r.suspend(pos, fieldStart, closedAt, inQuotes)
 		default:
 			pos++
 		}
@@ -326,7 +361,35 @@ func (r *Reader) scan() (recEnd, nlLen int, complete bool, err error) {
 		}
 		return r.recordField(r.end, 0, fieldStart, r.end, closedAt == r.end-1)
 	}
+	return r.suspend(pos, fieldStart, closedAt, inQuotes)
+}
+
+// suspend saves the state of a scan that needs more data and returns scan's
+// "incomplete" result. pos must be the first byte whose meaning depends on
+// data that has not arrived yet.
+func (r *Reader) suspend(pos, fieldStart, closedAt int, inQuotes bool) (int, int, bool, error) {
+	r.suspended = scanState{
+		active:     true,
+		pos:        pos,
+		fieldStart: fieldStart,
+		closedAt:   closedAt,
+		inQuotes:   inQuotes,
+	}
 	return 0, 0, false, nil
+}
+
+// shiftScan moves the state of a suspended scan back by n bytes, to match data
+// moved to the front of the buffer.
+func (r *Reader) shiftScan(n int) {
+	r.suspended.pos -= n
+	r.suspended.fieldStart -= n
+	if r.suspended.closedAt >= 0 {
+		r.suspended.closedAt -= n
+	}
+	for i := range r.fieldSpans {
+		r.fieldSpans[i].start -= n
+		r.fieldSpans[i].end -= n
+	}
 }
 
 // recordSpan records the field buf[fieldStart:pos] into r.fieldSpans. closed
@@ -391,10 +454,13 @@ func (r *Reader) appendField(fstart, fend int, stripQuote bool) {
 }
 
 // fill moves unprocessed bytes to the front of the buffer and reads more data.
+// An error that arrives together with data is kept in r.readErr, so that the
+// records in that data are returned before the error.
 func (r *Reader) fill() error {
 	if r.start > 0 {
 		n := copy(r.buf, r.buf[r.start:r.end])
 		r.end = n
+		r.shiftScan(r.start)
 		r.start = 0
 	}
 	if r.end == len(r.buf) {
@@ -422,17 +488,20 @@ func (r *Reader) fill() error {
 			r.buf = nb
 		}
 	}
-	n, err := r.r.Read(r.buf[r.end:])
-	r.end += n
-	if err != nil {
+	for i := 0; i < maxEmptyReads; i++ {
+		n, err := r.r.Read(r.buf[r.end:])
+		r.end += n
 		if err == io.EOF {
 			r.eof = true
 			return nil
 		}
-		return err
+		if n > 0 {
+			r.readErr = err
+			return nil
+		}
+		if err != nil {
+			return err
+		}
 	}
-	if n == 0 {
-		return io.ErrNoProgress
-	}
-	return nil
+	return io.ErrNoProgress
 }

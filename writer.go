@@ -5,12 +5,24 @@ import (
 	"io"
 	"math"
 	"strconv"
+	"strings"
 	"unicode"
 	"unicode/utf8"
 )
 
 // FieldValuer is implemented by custom types that can append their CSV field
 // representation directly into a scratch buffer with zero heap allocations.
+//
+// AppendCSV is called once per Write, with an empty dst, before any part of
+// the record is written: if it returns an error, Write returns that error and
+// nothing is written for the record. The returned slice is copied and never
+// modified, so it does not have to be based on dst.
+//
+// The Writer reuses the memory behind dst, so appending to it does not
+// allocate once the Writer has warmed up. The exception is an implementation
+// that uses more than 4 KB and returns only part of it, or that returns a slice
+// not starting at dst's first byte or with its capacity cut off: it may
+// allocate on every call, and can avoid that by keeping a buffer of its own.
 type FieldValuer interface {
 	AppendCSV(dst []byte) ([]byte, error)
 }
@@ -20,6 +32,21 @@ type FieldValuer interface {
 // (25 bytes) — so the first Write performs no allocation. Floats formatted
 // with 'f' can exceed this and grow the buffer lazily.
 const initialScratchSize = 32
+
+// typedColumnBytes lists every byte that formatted numbers and bools can
+// contain, including "NaN", "+Inf", "-Inf", "true" and "false".
+const typedColumnBytes = "0123456789+-.NaInftruels"
+
+// maxValuerRoom limits the room reserved for a FieldValuer that used more
+// memory than its final text needs, for example to trim trailing zeros.
+//
+// The Writer sees only the capacity of the returned slice. That is either the
+// room the valuer needed, which is worth keeping for the next record, or the
+// size of a large slice the valuer owns, which must not be reserved. Taking
+// over the returned slice would need no limit, but could overwrite the
+// valuer's own data. 4 KB is far more than a formatted number or date needs
+// and cheap to waste; the value affects only allocations, never the output.
+const maxValuerRoom = 4096
 
 // Writer writes CSV records with zero allocations per write.
 //
@@ -36,6 +63,10 @@ type Writer struct {
 	fieldsPerRecord int // expected fields per record; see WithFieldsPerRecord
 	maxBuf          int // record size cap; see WithMaxBufferSize
 	scratch         []byte
+
+	quoteTyped bool   // numbers and bools may contain the delimiter
+	valuerBuf  []byte // text of the current record's FieldValuer columns
+	valuerEnds []int  // end offset of each of those columns in valuerBuf
 }
 
 // NewWriter returns a Writer that writes CSV records to w, applying opts. If
@@ -53,6 +84,7 @@ func NewWriter(w io.Writer, opts ...Option) *Writer {
 		fieldsPerRecord: o.fieldsPerRecord,
 		maxBuf:          o.maxBuf,
 		scratch:         make([]byte, 0, initialScratchSize),
+		quoteTyped:      strings.IndexByte(typedColumnBytes, o.delimiter) >= 0,
 	}
 	bufSize := o.bufSize
 	if bufSize <= 0 {
@@ -87,21 +119,24 @@ func (w *Writer) Write(cols ...Column) error {
 	if len(cols) == 0 {
 		return ErrEmptyRecord
 	}
-	if w.maxBuf > 0 {
-		sz, err := w.recordSize(cols)
-		if err != nil {
-			w.err = err
-			return err
-		}
-		if sz > w.maxBuf {
-			w.err = ErrRecordTooLarge
-			return ErrRecordTooLarge
-		}
+	if err := w.formatValuers(cols); err != nil {
+		w.err = err
+		return err
+	}
+	if w.maxBuf > 0 && w.recordSize(cols) > w.maxBuf {
+		w.err = ErrRecordTooLarge
+		return ErrRecordTooLarge
 	}
 	countErr := w.checkFieldCount(len(cols))
+	valuers := 0
 	for i := range cols {
 		if i > 0 {
 			w.writeByte(w.comma)
+		}
+		if cols[i].kind == columnValuer {
+			w.writeField(w.valuerText(valuers))
+			valuers++
+			continue
 		}
 		w.writeColumn(&cols[i])
 	}
@@ -115,7 +150,69 @@ func (w *Writer) Write(cols ...Column) error {
 	return countErr
 }
 
-func (w *Writer) recordSize(cols []Column) (int, error) {
+// formatValuers formats the FieldValuer columns of cols into w.valuerBuf, so
+// that a failing one is noticed before any part of the record is written.
+// It stops with ErrRecordTooLarge once their text alone exceeds w.maxBuf.
+func (w *Writer) formatValuers(cols []Column) error {
+	w.valuerBuf = w.valuerBuf[:0]
+	w.valuerEnds = w.valuerEnds[:0]
+	for i := range cols {
+		c := &cols[i]
+		if c.kind != columnValuer {
+			continue
+		}
+		if c.valuer != nil {
+			n := len(w.valuerBuf)
+			text, err := c.valuer.AppendCSV(w.valuerBuf[n:n])
+			if err != nil {
+				return err
+			}
+			w.reserveValuer(n, cap(text))
+			// Copy even if text was appended in place: the valuer may have
+			// returned a slice of its own, which must not be reused here.
+			w.valuerBuf = append(w.valuerBuf, text...)
+			if w.maxBuf > 0 && len(w.valuerBuf) > w.maxBuf {
+				return ErrRecordTooLarge
+			}
+		}
+		w.valuerEnds = append(w.valuerEnds, len(w.valuerBuf))
+	}
+	return nil
+}
+
+// reserveValuer makes room in w.valuerBuf for size bytes after the first n, up
+// to maxValuerRoom, so that a valuer needing more room than its final text does
+// not have to allocate it for every record.
+func (w *Writer) reserveValuer(n, size int) {
+	if size > maxValuerRoom {
+		size = maxValuerRoom
+	}
+	if newCap := n + size; newCap > cap(w.valuerBuf) {
+		// At least double, so that a record with many valuers does not copy
+		// the buffer for each of them.
+		if newCap < 2*cap(w.valuerBuf) {
+			newCap = 2 * cap(w.valuerBuf)
+		}
+		buf := make([]byte, n, newCap)
+		copy(buf, w.valuerBuf)
+		w.valuerBuf = buf
+	}
+}
+
+// valuerText returns the text of the i-th FieldValuer column of the current
+// record. It is valid until the next call to formatValuers.
+func (w *Writer) valuerText(i int) string {
+	start := 0
+	if i > 0 {
+		start = w.valuerEnds[i-1]
+	}
+	return bytesToString(w.valuerBuf[start:w.valuerEnds[i]])
+}
+
+// recordSize returns the number of bytes cols occupies in the output. If that
+// exceeds w.maxBuf, it may stop early and return any size above it.
+// formatValuers must have been called for cols.
+func (w *Writer) recordSize(cols []Column) int {
 	total := len(cols) - 1 // delimiters
 	if w.useCRLF {
 		total += 2
@@ -123,64 +220,51 @@ func (w *Writer) recordSize(cols []Column) (int, error) {
 		total += 1
 	}
 
+	valuers := 0
 	for i := range cols {
 		c := &cols[i]
 		switch c.kind {
 		case columnString, columnBytes:
-			s := c.s
-			if !fieldNeedsQuotes(s, w.comma) {
-				total += len(s)
-			} else {
-				total += 2 + len(s)
-				for j := 0; j < len(s); j++ {
-					if s[j] == '"' {
-						total++
-					}
-				}
-			}
+			total += w.fieldSize(c.s)
 		case columnInt:
 			w.scratch = strconv.AppendInt(w.scratch[:0], int64(c.n), 10)
-			total += len(w.scratch)
+			total += w.typedSize(bytesToString(w.scratch))
 		case columnUint:
 			w.scratch = strconv.AppendUint(w.scratch[:0], c.n, 10)
-			total += len(w.scratch)
+			total += w.typedSize(bytesToString(w.scratch))
 		case columnFloat:
 			w.scratch = strconv.AppendFloat(w.scratch[:0], math.Float64frombits(c.n), 'f', -1, 64)
-			total += len(w.scratch)
+			total += w.typedSize(bytesToString(w.scratch))
 		case columnFloat32:
 			w.scratch = strconv.AppendFloat(w.scratch[:0], math.Float64frombits(c.n), 'f', -1, 32)
-			total += len(w.scratch)
+			total += w.typedSize(bytesToString(w.scratch))
 		case columnBool:
-			if c.n != 0 {
-				total += 4
-			} else {
-				total += 5
-			}
+			total += w.typedSize(boolText(c.n))
 		case columnValuer:
-			if c.valuer != nil {
-				b, err := c.valuer.AppendCSV(w.scratch[:0])
-				if err != nil {
-					return 0, err
-				}
-				w.scratch = b
-				s := bytesToString(w.scratch)
-				if !fieldNeedsQuotes(s, w.comma) {
-					total += len(s)
-				} else {
-					total += 2 + len(s)
-					for j := 0; j < len(s); j++ {
-						if s[j] == '"' {
-							total++
-						}
-					}
-				}
-			}
+			total += w.fieldSize(w.valuerText(valuers))
+			valuers++
 		}
 		if total > w.maxBuf {
-			return total, nil
+			return total
 		}
 	}
-	return total, nil
+	return total
+}
+
+// fieldSize returns the number of bytes writeField writes for field.
+func (w *Writer) fieldSize(field string) int {
+	if !fieldNeedsQuotes(field, w.comma) {
+		return len(field)
+	}
+	return 2 + len(field) + strings.Count(field, `"`)
+}
+
+// typedSize returns the number of bytes writeTyped writes for s.
+func (w *Writer) typedSize(s string) int {
+	if w.quoteTyped {
+		return w.fieldSize(s)
+	}
+	return len(s)
 }
 
 // checkFieldCount enforces the expected fields per record. A positive count
@@ -234,41 +318,44 @@ func (w *Writer) FieldsPerRecord() int {
 	return w.fieldsPerRecord
 }
 
+// writeColumn writes any column except a FieldValuer, which Write handles.
 func (w *Writer) writeColumn(c *Column) {
 	switch c.kind {
 	case columnString, columnBytes:
 		w.writeField(c.s)
 	case columnInt:
 		w.scratch = strconv.AppendInt(w.scratch[:0], int64(c.n), 10)
-		w.writeBytes(w.scratch)
+		w.writeTyped(bytesToString(w.scratch))
 	case columnUint:
 		w.scratch = strconv.AppendUint(w.scratch[:0], c.n, 10)
-		w.writeBytes(w.scratch)
+		w.writeTyped(bytesToString(w.scratch))
 	case columnFloat:
 		w.scratch = strconv.AppendFloat(w.scratch[:0], math.Float64frombits(c.n), 'f', -1, 64)
-		w.writeBytes(w.scratch)
+		w.writeTyped(bytesToString(w.scratch))
 	case columnFloat32:
 		w.scratch = strconv.AppendFloat(w.scratch[:0], math.Float64frombits(c.n), 'f', -1, 32)
-		w.writeBytes(w.scratch)
+		w.writeTyped(bytesToString(w.scratch))
 	case columnBool:
-		if c.n != 0 {
-			w.writeString("true")
-		} else {
-			w.writeString("false")
-		}
-	case columnValuer:
-		if c.valuer == nil {
-			w.writeField("")
-			return
-		}
-		b, err := c.valuer.AppendCSV(w.scratch[:0])
-		if err != nil {
-			w.err = err
-			return
-		}
-		w.scratch = b
-		w.writeField(bytesToString(w.scratch))
+		w.writeTyped(boolText(c.n))
 	}
+}
+
+// boolText returns the text of a bool column with payload n.
+func boolText(n uint64) string {
+	if n != 0 {
+		return "true"
+	}
+	return "false"
+}
+
+// writeTyped writes the text of a number or bool. Such text needs quotes only
+// if it contains the delimiter, which is impossible for common delimiters.
+func (w *Writer) writeTyped(s string) {
+	if w.quoteTyped {
+		w.writeField(s)
+		return
+	}
+	w.writeString(s)
 }
 
 func (w *Writer) writeField(field string) {
@@ -312,13 +399,6 @@ func (w *Writer) writeString(s string) {
 		return
 	}
 	_, w.err = w.w.WriteString(s)
-}
-
-func (w *Writer) writeBytes(p []byte) {
-	if w.err != nil {
-		return
-	}
-	_, w.err = w.w.Write(p)
 }
 
 func (w *Writer) writeByte(c byte) {

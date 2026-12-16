@@ -355,6 +355,9 @@ go-zerocsv intentionally makes trade-offs to achieve zero allocations:
   multi-rune delimiters are not supported.
 - **No comments or whitespace trimming**: Comment lines (`#`) are not recognized, and
   leading whitespace is not automatically stripped.
+- **CRLF applies to record endings only**: With `WithCRLF()`, line breaks inside fields
+  are written unchanged. `encoding/csv` rewrites `\n` inside a field as `\r\n` and
+  deletes a lone `\r`.
 - **Non-resumable parse errors**: Once a fatal parse error occurs, `Read` and `ReadAll`
   continue returning it. (Field-count mismatches are non-fatal, matching `encoding/csv`).
 
