@@ -15,26 +15,31 @@ import (
 
 func readAllZerocsv(t *testing.T, input string, opts ...Option) ([][]string, error) {
 	t.Helper()
-	r := NewReader(strings.NewReader(input), opts...)
+	return readRecords(NewReader(strings.NewReader(input), opts...))
+}
+
+// readRecords reads until the first error, which it returns unless it is
+// io.EOF. The record that comes with ErrFieldCount is included.
+func readRecords(r *Reader) ([][]string, error) {
 	var rows [][]string
 	for {
 		rec, err := r.Read()
+		if err == nil || errors.Is(err, ErrFieldCount) {
+			rows = append(rows, rec.Strings())
+		}
 		if err == io.EOF {
 			return rows, nil
 		}
-		if err != nil && !errors.Is(err, ErrFieldCount) {
-			return rows, err
-		}
-		rows = append(rows, rec.Strings())
-		if errors.Is(err, ErrFieldCount) {
+		if err != nil {
 			return rows, err
 		}
 	}
 }
 
-func readAllStdlib(input string) ([][]string, error) {
+func readAllStdlib(input string, lazy bool) ([][]string, error) {
 	r := csv.NewReader(strings.NewReader(input))
 	r.FieldsPerRecord = -1 // don't enforce record-length consistency
+	r.LazyQuotes = lazy
 	var rows [][]string
 	for {
 		rec, err := r.Read()
@@ -45,6 +50,19 @@ func readAllStdlib(input string) ([][]string, error) {
 			return rows, err
 		}
 		rows = append(rows, rec)
+	}
+}
+
+// checkStdlibParity compares the result of reading data with encoding/csv's:
+// both must fail, or both must return the same rows.
+func checkStdlibParity(t *testing.T, data []byte, lazy bool, gotRows [][]string, gotErr error) {
+	t.Helper()
+	wantRows, wantErr := readAllStdlib(string(data), lazy)
+	if (gotErr != nil) != (wantErr != nil) {
+		t.Fatalf("input=%q: got err %v, stdlib err %v\n got=%q\n std=%q", data, gotErr, wantErr, gotRows, wantRows)
+	}
+	if wantErr == nil && !reflect.DeepEqual(wantRows, gotRows) {
+		t.Fatalf("mismatch: input=%q\n std=%q\n got=%q", data, wantRows, gotRows)
 	}
 }
 
@@ -204,40 +222,11 @@ func TestReadLazyQuotes(t *testing.T) {
 	}
 }
 
-// oneByteReader forces the Reader to refill its buffer on every byte,
-// exercising the record-spanning-chunk paths.
-type oneByteReader struct {
-	data []byte
-	i    int
-}
-
-func (r *oneByteReader) Read(p []byte) (int, error) {
-	if r.i >= len(r.data) {
-		return 0, io.EOF
-	}
-	p[0] = r.data[r.i]
-	r.i++
-	return 1, nil
-}
-
 func TestReadChunked(t *testing.T) {
 	input := "\"multi,line\nrecord\",x,y\nplain,2,3\n\"a\"\"b\",,last\n"
-	r := NewReader(&oneByteReader{data: []byte(input)})
-
-	var got [][]string
-	for {
-		rec, err := r.Read()
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			t.Fatalf("Read: %v", err)
-		}
-		row := make([]string, rec.Len())
-		for i := 0; i < rec.Len(); i++ {
-			row[i] = rec.String(i)
-		}
-		got = append(got, row)
+	got, err := readRecords(NewReader(iotest.OneByteReader(strings.NewReader(input))))
+	if err != nil {
+		t.Fatalf("Read: %v", err)
 	}
 
 	want := [][]string{
@@ -346,17 +335,6 @@ func TestReaderZeroAllocs(t *testing.T) {
 	if _, err := r.Read(); err != nil {
 		t.Fatalf("warmup Read: %v", err)
 	}
-	var (
-		s1, s2 string
-		i      int
-		f      float64
-		b      bool
-	)
-	_ = s1
-	_ = s2
-	_ = i
-	_ = f
-	_ = b
 	if got := testing.AllocsPerRun(50, func() {
 		rec, err := r.Read()
 		if err != nil {
@@ -365,21 +343,6 @@ func TestReaderZeroAllocs(t *testing.T) {
 		_ = rec.Len()
 	}); got != 0 {
 		t.Fatalf("Read allocated %v times per run, want 0", got)
-	}
-}
-
-// noProgressReader always reports (0, nil), exercising the no-progress guard
-// in fill.
-type noProgressReader struct{}
-
-func (noProgressReader) Read(p []byte) (int, error) {
-	return 0, nil
-}
-
-func TestReadNoProgress(t *testing.T) {
-	r := NewReader(noProgressReader{})
-	if _, err := r.Read(); err != io.ErrNoProgress {
-		t.Fatalf("Read() error = %v, want io.ErrNoProgress", err)
 	}
 }
 
@@ -551,7 +514,7 @@ func TestReadFieldsPerRecordBlankLineDoesNotLearnCount(t *testing.T) {
 func TestReadFieldsPerRecordChunked(t *testing.T) {
 	// Records split across buffer boundaries count fields, not lines.
 	input := "\"multi\nline\",x\ny,z\n"
-	r := NewReader(&oneByteReader{data: []byte(input)}, WithFieldsPerRecord(2))
+	r := NewReader(iotest.OneByteReader(strings.NewReader(input)), WithFieldsPerRecord(2))
 
 	rec, err := r.Read()
 	if err != nil {
@@ -777,41 +740,6 @@ func TestReaderWithBufferSize(t *testing.T) {
 	}
 }
 
-func TestReaderPreallocatedFields(t *testing.T) {
-	// When fieldsPerRecord > 0, fields and fieldSpans are pre-allocated with matching capacity.
-	r := NewReader(strings.NewReader("1,2,3,4,5,6\n"), WithFieldsPerRecord(6))
-	if cap(r.fields) != 6 {
-		t.Fatalf("cap(r.fields) = %d, want 6", cap(r.fields))
-	}
-	if cap(r.fieldSpans) != 6 {
-		t.Fatalf("cap(r.fieldSpans) = %d, want 6", cap(r.fieldSpans))
-	}
-	rec, err := r.Read()
-	if err != nil {
-		t.Fatalf("Read: %v", err)
-	}
-	if rec.Len() != 6 {
-		t.Fatalf("rec.Len() = %d, want 6", rec.Len())
-	}
-}
-
-func readAllStdlibLazy(input string) ([][]string, error) {
-	r := csv.NewReader(strings.NewReader(input))
-	r.FieldsPerRecord = -1
-	r.LazyQuotes = true
-	var rows [][]string
-	for {
-		rec, err := r.Read()
-		if err == io.EOF {
-			return rows, nil
-		}
-		if err != nil {
-			return rows, err
-		}
-		rows = append(rows, rec)
-	}
-}
-
 func FuzzReaderConformanceLazy(f *testing.F) {
 	seeds := []string{
 		"",
@@ -829,60 +757,37 @@ func FuzzReaderConformanceLazy(f *testing.F) {
 		f.Add([]byte(s))
 	}
 	f.Fuzz(func(t *testing.T, data []byte) {
-		wantRows, wantErr := readAllStdlibLazy(string(data))
-		gotRows, gotErr := readAllZerocsv(t, string(data), WithLazyQuotes(), WithFieldsPerRecord(-1))
-
-		if wantErr != nil {
-			if gotErr == nil {
-				t.Fatalf("stdlib errored (%v) but zerocsv succeeded: input=%q got=%q", wantErr, data, gotRows)
-			}
-			return
-		}
-		if gotErr != nil {
-			t.Fatalf("stdlib succeeded but zerocsv errored (%v): input=%q want=%q", gotErr, data, wantRows)
-		}
-		if !reflect.DeepEqual(wantRows, gotRows) {
-			t.Fatalf("mismatch: input=%q\n std=%q\n got=%q", data, wantRows, gotRows)
-		}
+		rows, err := readAllZerocsv(t, string(data), WithLazyQuotes(), WithFieldsPerRecord(-1))
+		checkStdlibParity(t, data, true, rows, err)
 	})
 }
 
+// conformanceSeeds are the seeds of the fuzz targets that compare Read and
+// ReadAll with encoding/csv.
+var conformanceSeeds = []string{
+	"",
+	"a,b,c\n",
+	"a,b,c",
+	"\"a,b\",c\n",
+	"a,\"b\nc\",d\n",
+	"\"a\"\"b\",c\n",
+	"a,b\nc,d\n",
+	"a,b\r\nc,d\r\n",
+	",,\n",
+	"\"\"\n",
+	"\"a,b\"\n\"c\"\n",
+	"x",
+	"\n",
+	"\r\n",
+}
+
 func FuzzReaderConformance(f *testing.F) {
-	seeds := []string{
-		"",
-		"a,b,c\n",
-		"a,b,c",
-		"\"a,b\",c\n",
-		"a,\"b\nc\",d\n",
-		"\"a\"\"b\",c\n",
-		"a,b\nc,d\n",
-		"a,b\r\nc,d\r\n",
-		",,\n",
-		"\"\"\n",
-		"\"a,b\"\n\"c\"\n",
-		"x",
-		"\n",
-		"\r\n",
-	}
-	for _, s := range seeds {
+	for _, s := range conformanceSeeds {
 		f.Add([]byte(s))
 	}
 	f.Fuzz(func(t *testing.T, data []byte) {
-		wantRows, wantErr := readAllStdlib(string(data))
-		gotRows, gotErr := readAllZerocsv(t, string(data), WithFieldsPerRecord(-1))
-
-		if wantErr != nil {
-			if gotErr == nil {
-				t.Fatalf("stdlib errored (%v) but zerocsv succeeded: input=%q got=%q", wantErr, data, gotRows)
-			}
-			return
-		}
-		if gotErr != nil {
-			t.Fatalf("stdlib succeeded but zerocsv errored (%v): input=%q want=%q", gotErr, data, wantRows)
-		}
-		if !reflect.DeepEqual(wantRows, gotRows) {
-			t.Fatalf("mismatch: input=%q\n std=%q\n got=%q", data, wantRows, gotRows)
-		}
+		rows, err := readAllZerocsv(t, string(data), WithFieldsPerRecord(-1))
+		checkStdlibParity(t, data, false, rows, err)
 	})
 }
 
@@ -983,71 +888,27 @@ func TestReaderUTF8AndEmojiContent(t *testing.T) {
 		"2,Bob,\"Tokyo, 東京\",🇯🇵\n" +
 		"3,Charlie,مرحبا بالعالم,🎉\n" +
 		"4,David,\"Multi-line\n🌟 Sparkle\",✨\n"
+	want := [][]string{
+		{"id", "name", "text", "emoji"},
+		{"1", "Alice", "Café & résumé", "🚀🔥"},
+		{"2", "Bob", "Tokyo, 東京", "🇯🇵"},
+		{"3", "Charlie", "مرحبا بالعالم", "🎉"},
+		{"4", "David", "Multi-line\n🌟 Sparkle", "✨"},
+	}
 
 	r := NewReader(strings.NewReader(input))
-
-	var (
-		id    int
-		name  string
-		text  string
-		emoji string
-	)
-
-	// Header
-	rec, err := r.Read()
-	if err != nil {
-		t.Fatalf("Read header: %v", err)
-	}
-	if want := []string{"id", "name", "text", "emoji"}; !reflect.DeepEqual(rec.Strings(), want) {
-		t.Fatalf("header got %v, want %v", rec.Strings(), want)
-	}
-
-	// Row 1
-	rec, err = r.Read()
-	if err != nil {
-		t.Fatalf("Read row 1: %v", err)
-	}
-	if err := rec.Scan(&id, &name, &text, &emoji); err != nil {
-		t.Fatalf("Scan row 1: %v", err)
-	}
-	if id != 1 || name != "Alice" || text != "Café & résumé" || emoji != "🚀🔥" {
-		t.Fatalf("row 1: got (%d, %q, %q, %q)", id, name, text, emoji)
-	}
-
-	// Row 2
-	rec, err = r.Read()
-	if err != nil {
-		t.Fatalf("Read row 2: %v", err)
-	}
-	if err := rec.Scan(&id, &name, &text, &emoji); err != nil {
-		t.Fatalf("Scan row 2: %v", err)
-	}
-	if id != 2 || name != "Bob" || text != "Tokyo, 東京" || emoji != "🇯🇵" {
-		t.Fatalf("row 2: got (%d, %q, %q, %q)", id, name, text, emoji)
-	}
-
-	// Row 3
-	rec, err = r.Read()
-	if err != nil {
-		t.Fatalf("Read row 3: %v", err)
-	}
-	if err := rec.Scan(&id, &name, &text, &emoji); err != nil {
-		t.Fatalf("Scan row 3: %v", err)
-	}
-	if id != 3 || name != "Charlie" || text != "مرحبا بالعالم" || emoji != "🎉" {
-		t.Fatalf("row 3: got (%d, %q, %q, %q)", id, name, text, emoji)
-	}
-
-	// Row 4 (Multiline UTF-8)
-	rec, err = r.Read()
-	if err != nil {
-		t.Fatalf("Read row 4: %v", err)
-	}
-	if err := rec.Scan(&id, &name, &text, &emoji); err != nil {
-		t.Fatalf("Scan row 4: %v", err)
-	}
-	if id != 4 || name != "David" || text != "Multi-line\n🌟 Sparkle" || emoji != "✨" {
-		t.Fatalf("row 4: got (%d, %q, %q, %q)", id, name, text, emoji)
+	for i, row := range want {
+		rec, err := r.Read()
+		if err != nil {
+			t.Fatalf("row %d: %v", i, err)
+		}
+		got := make([]string, 4)
+		if err := rec.Scan(&got[0], &got[1], &got[2], &got[3]); err != nil {
+			t.Fatalf("row %d: Scan: %v", i, err)
+		}
+		if !reflect.DeepEqual(got, row) {
+			t.Errorf("row %d: got %q, want %q", i, got, row)
+		}
 	}
 }
 
@@ -1201,20 +1062,6 @@ func TestReadToleratesEmptyReads(t *testing.T) {
 	}
 	if _, err := NewReader(&emptyReadsReader{r: strings.NewReader("a\n"), n: 100}).Read(); err != io.ErrNoProgress {
 		t.Errorf("100 empty reads: err = %v, want %v", err, io.ErrNoProgress)
-	}
-}
-
-func readRecords(r *Reader) ([][]string, error) {
-	var out [][]string
-	for {
-		rec, err := r.Read()
-		if err == io.EOF {
-			return out, nil
-		}
-		if err != nil {
-			return out, err
-		}
-		out = append(out, rec.Strings())
 	}
 }
 

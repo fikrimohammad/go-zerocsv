@@ -149,122 +149,31 @@ func scanField(dst any, field []byte) error {
 		}
 		*p = v
 	case *int:
-		if p == nil {
-			return ErrNilDestinationPointer
-		}
-		v, err := strconv.ParseInt(string(field), 10, 0)
-		if err != nil {
-			return err
-		}
-		*p = int(v)
+		return scanInt(p, field, 0)
 	case *int8:
-		if p == nil {
-			return ErrNilDestinationPointer
-		}
-		v, err := strconv.ParseInt(string(field), 10, 8)
-		if err != nil {
-			return err
-		}
-		*p = int8(v)
+		return scanInt(p, field, 8)
 	case *int16:
-		if p == nil {
-			return ErrNilDestinationPointer
-		}
-		v, err := strconv.ParseInt(string(field), 10, 16)
-		if err != nil {
-			return err
-		}
-		*p = int16(v)
+		return scanInt(p, field, 16)
 	case *int32:
-		if p == nil {
-			return ErrNilDestinationPointer
-		}
-		v, err := strconv.ParseInt(string(field), 10, 32)
-		if err != nil {
-			return err
-		}
-		*p = int32(v)
+		return scanInt(p, field, 32)
 	case *int64:
-		if p == nil {
-			return ErrNilDestinationPointer
-		}
-		v, err := strconv.ParseInt(string(field), 10, 64)
-		if err != nil {
-			return err
-		}
-		*p = v
+		return scanInt(p, field, 64)
 	case *uint:
-		if p == nil {
-			return ErrNilDestinationPointer
-		}
-		v, err := strconv.ParseUint(string(field), 10, 0)
-		if err != nil {
-			return err
-		}
-		*p = uint(v)
+		return scanUint(p, field, 0)
 	case *uint8:
-		if p == nil {
-			return ErrNilDestinationPointer
-		}
-		v, err := strconv.ParseUint(string(field), 10, 8)
-		if err != nil {
-			return err
-		}
-		*p = uint8(v)
+		return scanUint(p, field, 8)
 	case *uint16:
-		if p == nil {
-			return ErrNilDestinationPointer
-		}
-		v, err := strconv.ParseUint(string(field), 10, 16)
-		if err != nil {
-			return err
-		}
-		*p = uint16(v)
+		return scanUint(p, field, 16)
 	case *uint32:
-		if p == nil {
-			return ErrNilDestinationPointer
-		}
-		v, err := strconv.ParseUint(string(field), 10, 32)
-		if err != nil {
-			return err
-		}
-		*p = uint32(v)
+		return scanUint(p, field, 32)
 	case *uint64:
-		if p == nil {
-			return ErrNilDestinationPointer
-		}
-		v, err := strconv.ParseUint(string(field), 10, 64)
-		if err != nil {
-			return err
-		}
-		*p = v
+		return scanUint(p, field, 64)
 	case *uintptr:
-		if p == nil {
-			return ErrNilDestinationPointer
-		}
-		v, err := strconv.ParseUint(string(field), 10, 0)
-		if err != nil {
-			return err
-		}
-		*p = uintptr(v)
+		return scanUint(p, field, 0)
 	case *float32:
-		if p == nil {
-			return ErrNilDestinationPointer
-		}
-		v, err := strconv.ParseFloat(string(field), 32)
-		if err != nil {
-			return err
-		}
-		*p = float32(v)
+		return scanFloat(p, field, 32)
 	case *float64:
-		if p == nil {
-			return ErrNilDestinationPointer
-		}
-		v, err := strconv.ParseFloat(string(field), 64)
-		if err != nil {
-			return err
-		}
-		*p = v
+		return scanFloat(p, field, 64)
 	case FieldScanner:
 		if p == nil || (reflect.ValueOf(p).Kind() == reflect.Pointer && reflect.ValueOf(p).IsNil()) {
 			return ErrNilDestinationPointer
@@ -273,5 +182,44 @@ func scanField(dst any, field []byte) error {
 	default:
 		return fmt.Errorf("cannot scan into %T", dst)
 	}
+	return nil
+}
+
+// scanInt parses field into *p as an integer of the given bit size.
+func scanInt[T int | int8 | int16 | int32 | int64](p *T, field []byte, bits int) error {
+	if p == nil {
+		return ErrNilDestinationPointer
+	}
+	v, err := strconv.ParseInt(string(field), 10, bits)
+	if err != nil {
+		return err
+	}
+	*p = T(v)
+	return nil
+}
+
+// scanUint parses field into *p as an unsigned integer of the given bit size.
+func scanUint[T uint | uint8 | uint16 | uint32 | uint64 | uintptr](p *T, field []byte, bits int) error {
+	if p == nil {
+		return ErrNilDestinationPointer
+	}
+	v, err := strconv.ParseUint(string(field), 10, bits)
+	if err != nil {
+		return err
+	}
+	*p = T(v)
+	return nil
+}
+
+// scanFloat parses field into *p as a float of the given bit size.
+func scanFloat[T float32 | float64](p *T, field []byte, bits int) error {
+	if p == nil {
+		return ErrNilDestinationPointer
+	}
+	v, err := strconv.ParseFloat(string(field), bits)
+	if err != nil {
+		return err
+	}
+	*p = T(v)
 	return nil
 }

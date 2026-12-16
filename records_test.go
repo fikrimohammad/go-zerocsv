@@ -373,44 +373,15 @@ func TestReadAllRoundTripWithWriter(t *testing.T) {
 }
 
 func FuzzRecordsConformance(f *testing.F) {
-	seeds := []string{
-		"",
-		"a,b,c\n",
-		"a,b,c",
-		"\"a,b\",c\n",
-		"a,\"b\nc\",d\n",
-		"\"a\"\"b\",c\n",
-		"a,b\nc,d\n",
-		"a,b\r\nc,d\r\n",
-		",,\n",
-		"\"\"\n",
-		"\"a,b\"\n\"c\"\n",
-		"x",
-		"\n",
-		"\r\n",
-	}
-	for _, s := range seeds {
+	for _, s := range conformanceSeeds {
 		f.Add([]byte(s))
 	}
 	f.Fuzz(func(t *testing.T, data []byte) {
-		wantRows, wantErr := readAllStdlib(string(data))
-		records, gotErr := NewReader(strings.NewReader(string(data)), WithFieldsPerRecord(-1)).ReadAll()
-
-		if wantErr != nil {
-			if gotErr == nil {
-				t.Fatalf("stdlib errored (%v) but zerocsv succeeded: input=%q", wantErr, data)
-			}
-			return
-		}
-		if gotErr != nil {
-			t.Fatalf("stdlib succeeded but zerocsv errored (%v): input=%q", gotErr, data)
-		}
-		var gotRows [][]string
+		records, err := NewReader(bytes.NewReader(data), WithFieldsPerRecord(-1)).ReadAll()
+		var rows [][]string
 		for _, rec := range records {
-			gotRows = append(gotRows, rec.Strings())
+			rows = append(rows, rec.Strings())
 		}
-		if !reflect.DeepEqual(wantRows, gotRows) {
-			t.Fatalf("mismatch: input=%q\n std=%q\n got=%q", data, wantRows, gotRows)
-		}
+		checkStdlibParity(t, data, false, rows, err)
 	})
 }

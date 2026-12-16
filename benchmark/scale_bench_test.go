@@ -104,7 +104,7 @@ func BenchmarkReadScale(b *testing.B) {
 			b.ReportAllocs()
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
-				readZerocsv(data)
+				readZerocsv(bytes.NewReader(data))
 			}
 		})
 		b.Run(fmt.Sprintf("stdlib/%d", n), func(b *testing.B) {
@@ -113,7 +113,7 @@ func BenchmarkReadScale(b *testing.B) {
 			b.ReportAllocs()
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
-				readStdlib(data)
+				readStdlib(bytes.NewReader(data), false)
 			}
 		})
 		b.Run(fmt.Sprintf("stdlib-reuse/%d", n), func(b *testing.B) {
@@ -122,14 +122,14 @@ func BenchmarkReadScale(b *testing.B) {
 			b.ReportAllocs()
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
-				readStdlibReuseRecord(data)
+				readStdlib(bytes.NewReader(data), true)
 			}
 		})
 	}
 }
 
-func readZerocsv(data []byte) {
-	r := zerocsv.NewReader(bytes.NewReader(data))
+func readZerocsv(src io.Reader) {
+	r := zerocsv.NewReader(src)
 	fields := 0
 	for {
 		rec, err := r.Read()
@@ -141,14 +141,15 @@ func readZerocsv(data []byte) {
 		}
 		fields += rec.Len()
 	}
-	if fields < 0 {
-		panic(fields)
+	if fields == 0 {
+		panic("read 0 fields")
 	}
 }
 
-func readStdlib(data []byte) {
-	r := csv.NewReader(bytes.NewReader(data))
+func readStdlib(src io.Reader, reuse bool) {
+	r := csv.NewReader(src)
 	r.FieldsPerRecord = -1
+	r.ReuseRecord = reuse
 	fields := 0
 	for {
 		rec, err := r.Read()
@@ -158,33 +159,9 @@ func readStdlib(data []byte) {
 		if err != nil {
 			panic(err)
 		}
-		for i := range rec {
-			fields += len(rec[i])
-		}
+		fields += len(rec)
 	}
-	if fields < 0 {
-		panic(fields)
-	}
-}
-
-func readStdlibReuseRecord(data []byte) {
-	r := csv.NewReader(bytes.NewReader(data))
-	r.FieldsPerRecord = -1
-	r.ReuseRecord = true
-	fields := 0
-	for {
-		rec, err := r.Read()
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			panic(err)
-		}
-		for i := range rec {
-			fields += len(rec[i])
-		}
-	}
-	if fields < 0 {
-		panic(fields)
+	if fields == 0 {
+		panic("read 0 fields")
 	}
 }
