@@ -2,17 +2,17 @@ package zerocsv
 
 import "unicode/utf8"
 
-// DefaultDelimiter is the standard comma delimiter for CSV files.
+// DefaultDelimiter is the default field delimiter.
 const DefaultDelimiter = ','
 
-// DefaultBufferSize is the initial capacity of the Reader's reusable buffer (4 KB).
+// DefaultBufferSize is the default initial buffer size in bytes.
 const DefaultBufferSize = 4096
 
 // Option configures a Writer or Reader at construction time.
 type Option func(*options)
 
-// options holds configuration shared by the Writer and Reader. Fields that
-// only apply to one of the two are simply ignored by the other.
+// options holds the configuration of Writers and Readers. Each ignores the
+// fields that do not apply to it.
 type options struct {
 	delimiter       byte
 	useCRLF         bool
@@ -29,10 +29,9 @@ func defaultOptions() *options {
 	}
 }
 
-// WithBufferSize sets the initial size of the Writer or Reader's buffer in
-// bytes. A non-positive n uses DefaultBufferSize (4096 bytes). For a Reader,
-// if WithMaxBufferSize is also configured and n exceeds maxBuf, the initial
-// buffer size is capped at maxBuf.
+// WithBufferSize sets the initial buffer size of the Writer or Reader to n
+// bytes, limited by WithMaxBufferSize. A non-positive n uses
+// DefaultBufferSize.
 func WithBufferSize(n int) Option {
 	return func(o *options) {
 		if n > 0 {
@@ -95,21 +94,17 @@ func WithFieldsPerRecord(n int) Option {
 	}
 }
 
-// WithMaxBufferSize caps the Writer or Reader's internal buffer at n bytes.
-// For a Reader, a record larger than n cannot be parsed in memory, so Read
-// returns ErrRecordTooLarge rather than letting the buffer grow without bound.
-// For a Writer, the internal buffer allocated for buffered I/O will not exceed
-// n bytes. A non-positive n means no limit (the default).
+// WithMaxBufferSize limits the buffer of the Writer or Reader to n bytes. Read
+// and Write return ErrRecordTooLarge for a larger record. A non-positive n
+// means no limit (the default).
 func WithMaxBufferSize(n int) Option {
 	return func(o *options) {
 		o.maxBuf = n
 	}
 }
 
-// validDelim reports whether c is a usable delimiter. Delimiters above 0x7f
-// are rejected: the parser scans single bytes, so a multi-byte UTF-8 delimiter
-// could never match, and a raw non-ASCII byte would silently corrupt the
-// parsing of any multibyte text.
+// validDelim reports whether c can be used as a delimiter. Bytes above 0x7f
+// are rejected because they are part of multi-byte UTF-8 characters.
 func validDelim(c byte) bool {
 	return c != 0 && c != '"' && c != '\r' && c != '\n' && c < utf8.RuneSelf
 }

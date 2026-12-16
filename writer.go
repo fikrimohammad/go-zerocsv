@@ -10,54 +10,38 @@ import (
 	"unicode/utf8"
 )
 
-// FieldValuer is implemented by custom types that can append their CSV field
-// representation directly into a scratch buffer with zero heap allocations.
+// FieldValuer is implemented by types that format themselves as a CSV field.
 //
-// AppendCSV is called once per Write, with an empty dst, before any part of
-// the record is written: if it returns an error, Write returns that error and
-// nothing is written for the record. The returned slice is copied and never
-// modified, so it does not have to be based on dst.
+// AppendCSV appends the field text, without CSV quoting, to dst and returns
+// the result. It must not retain dst. Write calls it once, with an empty dst,
+// before any part of the record is written. The returned slice is copied and
+// never modified. An error stops the Writer: nothing is written for the
+// record, and every later Write and Flush returns it.
 //
-// Implementations must not retain dst. An error stops the Writer: every later
-// Write and Flush returns it.
-//
-// The Writer reuses the memory behind dst, so appending to it does not
-// allocate once the Writer has warmed up. The exception is an implementation
-// that uses more than 4 KB and returns only part of it, or that returns a slice
-// not starting at dst's first byte or with its capacity cut off: it may
-// allocate on every call, and can avoid that by keeping a buffer of its own.
+// The memory behind dst is reused, so appending to it normally does not
+// allocate. AppendCSV may allocate on every call if it uses more than 4 KB and
+// returns only part of it, or if the returned slice does not start at the
+// first byte of dst or has a reduced capacity.
 type FieldValuer interface {
 	AppendCSV(dst []byte) ([]byte, error)
 }
 
-// initialScratchSize pre-sizes the numeric/time scratch buffer. It covers the
-// longest common fields — int64/uint64 min/max (20 bytes) and RFC3339 time
-// (25 bytes) — so the first Write performs no allocation. Floats formatted
-// with 'f' can exceed this and grow the buffer lazily.
+// initialScratchSize is the initial size of the buffer for formatted numbers.
+// It fits every 64-bit integer. Long floats grow the buffer.
 const initialScratchSize = 32
 
-// typedColumnBytes lists every byte that formatted numbers and bools can
-// contain, including "NaN", "+Inf", "-Inf", "true" and "false".
+// typedColumnBytes lists every byte that a formatted number or bool can
+// contain, including those of "NaN", "+Inf", "-Inf", "true" and "false".
 const typedColumnBytes = "0123456789+-.NaInftruels"
 
-// maxValuerRoom limits the room reserved for a FieldValuer that used more
-// memory than its final text needs, for example to trim trailing zeros.
-//
-// The Writer sees only the capacity of the returned slice. That is either the
-// room the valuer needed, which is worth keeping for the next record, or the
-// size of a large slice the valuer owns, which must not be reserved. Taking
-// over the returned slice would need no limit, but could overwrite the
-// valuer's own data. 4 KB is far more than a formatted number or date needs
-// and cheap to waste; the value affects only allocations, never the output.
+// maxValuerRoom limits the spare capacity reserved after a FieldValuer returns
+// a slice with more capacity than text. Such a slice can also be a small part
+// of a large one owned by the valuer.
 const maxValuerRoom = 4096
 
-// Writer writes CSV records with zero allocations per write.
-//
-// The bufio.Writer and the numeric scratch buffer are allocated once in
-// NewWriter and reused for the lifetime of the Writer. Write/WriteAll perform
-// no heap allocations on the hot path as long as the caller reuses a []Column
-// slice (e.g. Write(row...)) rather than passing freshly constructed variadic
-// args.
+// Writer writes CSV records, reusing its buffers for every record. Write and
+// WriteAll do not allocate if the caller reuses a []Column slice, as in
+// Write(row...).
 type Writer struct {
 	w               *bufio.Writer
 	err             error
@@ -72,10 +56,9 @@ type Writer struct {
 	valuerEnds []int  // end offset of each of those columns in valuerBuf
 }
 
-// NewWriter returns a Writer that writes CSV records to w, applying opts. If
-// w is already a *bufio.Writer with a buffer at least as large as the configured
-// buffer size (default 4096 bytes), it is reused directly rather than being
-// wrapped again.
+// NewWriter returns a Writer that writes CSV records to w, applying opts. If w
+// is a *bufio.Writer with a buffer of at least the configured size, it is used
+// directly.
 func NewWriter(w io.Writer, opts ...Option) *Writer {
 	o := defaultOptions()
 	for _, opt := range opts {
@@ -93,7 +76,7 @@ func NewWriter(w io.Writer, opts ...Option) *Writer {
 	if o.maxBuf > 0 && bufSize > o.maxBuf {
 		bufSize = o.maxBuf
 	}
-	wr.w = bufio.NewWriterSize(w, bufSize) // reuses w if it is already large enough
+	wr.w = bufio.NewWriterSize(w, bufSize)
 	if !validDelim(o.delimiter) {
 		wr.err = ErrInvalidDelim
 	}
@@ -150,9 +133,8 @@ func (w *Writer) Write(cols ...Column) error {
 	return countErr
 }
 
-// formatValuers formats the FieldValuer columns of cols into w.valuerBuf, so
-// that a failing one is noticed before any part of the record is written.
-// It stops with ErrRecordTooLarge once their text alone exceeds w.maxBuf.
+// formatValuers formats the FieldValuer columns of cols into w.valuerBuf. It
+// returns ErrRecordTooLarge once their text alone exceeds w.maxBuf.
 func (w *Writer) formatValuers(cols []Column) error {
 	w.valuerBuf = w.valuerBuf[:0]
 	w.valuerEnds = w.valuerEnds[:0]
@@ -168,8 +150,7 @@ func (w *Writer) formatValuers(cols []Column) error {
 				return err
 			}
 			w.reserveValuer(n, cap(text))
-			// Copy even if text was appended in place: the valuer may have
-			// returned a slice of its own, which must not be reused here.
+			// text can be a slice owned by the valuer.
 			w.valuerBuf = append(w.valuerBuf, text...)
 			if w.maxBuf > 0 && len(w.valuerBuf) > w.maxBuf {
 				return ErrRecordTooLarge
@@ -181,15 +162,12 @@ func (w *Writer) formatValuers(cols []Column) error {
 }
 
 // reserveValuer makes room in w.valuerBuf for size bytes after the first n, up
-// to maxValuerRoom, so that a valuer needing more room than its final text does
-// not have to allocate it for every record.
+// to maxValuerRoom. When the buffer grows, its capacity at least doubles.
 func (w *Writer) reserveValuer(n, size int) {
 	if size > maxValuerRoom {
 		size = maxValuerRoom
 	}
 	if newCap := n + size; newCap > cap(w.valuerBuf) {
-		// At least double, so that a record with many valuers does not copy
-		// the buffer for each of them.
 		if newCap < 2*cap(w.valuerBuf) {
 			newCap = 2 * cap(w.valuerBuf)
 		}
@@ -209,9 +187,9 @@ func (w *Writer) valuerText(i int) string {
 	return bytesToString(w.valuerBuf[start:w.valuerEnds[i]])
 }
 
-// recordSize returns the number of bytes cols occupies in the output. If that
-// exceeds w.maxBuf, it may stop early and return any size above it.
-// formatValuers must have been called for cols.
+// recordSize returns the number of bytes that cols occupy in the output, or
+// some number above w.maxBuf if they exceed it. formatValuers must have been
+// called for cols.
 func (w *Writer) recordSize(cols []Column) int {
 	total := len(cols) - 1 // delimiters
 	if w.useCRLF {
@@ -255,10 +233,8 @@ func (w *Writer) typedSize(s string) int {
 	return len(s)
 }
 
-// checkFieldCount enforces the expected fields per record. A positive count
-// requires every record to match it and returns ErrFieldCount otherwise; a
-// zero count is learned from the first record written. Empty records never
-// reach this check because Write rejects them beforehand.
+// checkFieldCount returns ErrFieldCount if n differs from the expected number
+// of fields. If that number is 0, it is set to n.
 func (w *Writer) checkFieldCount(n int) error {
 	if w.fieldsPerRecord > 0 {
 		if n != w.fieldsPerRecord {
@@ -282,7 +258,7 @@ func (w *Writer) WriteAll(rows [][]Column) error {
 }
 
 // Flush writes any buffered data to the underlying writer and returns the
-// first error encountered during Write, WriteAll or Flush, if any.
+// first error encountered while writing, if any.
 func (w *Writer) Flush() error {
 	flushErr := w.w.Flush()
 	if w.err != nil {
@@ -292,16 +268,15 @@ func (w *Writer) Flush() error {
 	return w.err
 }
 
-// Error returns the first error encountered during Write, WriteAll or Flush,
-// or nil if none has occurred.
+// Error returns the first error encountered while writing, or nil if none has
+// occurred. ErrFieldCount and ErrEmptyRecord are not reported.
 func (w *Writer) Error() error {
 	return w.err
 }
 
-// FieldsPerRecord returns the expected number of fields per record, as
-// configured with WithFieldsPerRecord. With auto-detection (the default) it
-// is 0 until the first record is written, after which it is the field count
-// learned from that record; a negative value means no check is in effect.
+// FieldsPerRecord returns the expected number of fields per record. With
+// auto-detection (the default) it is 0 until the first record is written. A
+// negative value means that no check is made.
 func (w *Writer) FieldsPerRecord() int {
 	return w.fieldsPerRecord
 }
@@ -324,8 +299,8 @@ func (w *Writer) typedText(c *Column) string {
 	return bytesToString(w.scratch)
 }
 
-// writeTyped writes the text of a number or bool. Such text needs quotes only
-// if it contains the delimiter, which is impossible for common delimiters.
+// writeTyped writes the text of a number or bool, which needs quotes only if
+// it contains the delimiter.
 func (w *Writer) writeTyped(s string) {
 	if w.quoteTyped {
 		w.writeField(s)

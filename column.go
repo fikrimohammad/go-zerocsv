@@ -19,8 +19,7 @@ const (
 	ColumnKindValuer
 )
 
-// Column is a tagged, value-typed CSV field. Pass it to Write by value;
-// building and writing columns performs no heap allocation for all constructors.
+// Column is a single typed CSV field. Pass it to Write by value.
 type Column struct {
 	valuer FieldValuer
 	s      string
@@ -36,8 +35,8 @@ func (c Column) Kind() ColumnKind {
 // ColumnString returns a Column containing s.
 func ColumnString(s string) Column { return Column{kind: ColumnKindString, s: s} }
 
-// ColumnBytes returns a Column containing b. The slice is written as-is, with
-// no copy and no heap allocation.
+// ColumnBytes returns a Column containing b. The slice is not copied, so it
+// must not be modified until the column has been written.
 func ColumnBytes(b []byte) Column {
 	return Column{
 		kind: ColumnKindBytes,
@@ -45,8 +44,7 @@ func ColumnBytes(b []byte) Column {
 	}
 }
 
-// bytesToString returns a string pointing to the same backing array as b
-// without heap allocation.
+// bytesToString returns a string that shares the memory of b.
 func bytesToString(b []byte) string {
 	if len(b) == 0 {
 		return ""
@@ -104,6 +102,6 @@ func ColumnBool(v bool) Column {
 	return Column{kind: ColumnKindBool, n: n}
 }
 
-// ColumnValuer returns a Column containing v, which appends its CSV
-// representation with zero heap allocations.
+// ColumnValuer returns a Column with the text appended by v. A nil v is
+// written as an empty field.
 func ColumnValuer(v FieldValuer) Column { return Column{kind: ColumnKindValuer, valuer: v} }

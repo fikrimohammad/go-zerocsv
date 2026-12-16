@@ -13,8 +13,6 @@ import (
 
 var benchNames = []string{"alpha", "beta", "gamma", "delta", "epsilon"}
 
-// --- apples-to-apples: pure strings --------------------------------------
-
 func BenchmarkWriteStrings(b *testing.B) {
 	w := zerocsv.NewWriter(io.Discard)
 	cols := []zerocsv.Column{
@@ -43,8 +41,6 @@ func BenchmarkWriteStringsStdlib(b *testing.B) {
 		}
 	}
 }
-
-// --- realistic mixed types: ours converts zero-alloc, stdlib must strconv --
 
 func BenchmarkWriteMixed(b *testing.B) {
 	w := zerocsv.NewWriter(io.Discard)
@@ -82,8 +78,6 @@ func BenchmarkWriteMixedStdlib(b *testing.B) {
 		}
 	}
 }
-
-// --- mixed including a time column ---------------------------------------
 
 func BenchmarkWriteWithTime(b *testing.B) {
 	w := zerocsv.NewWriter(io.Discard)
@@ -126,8 +120,6 @@ func BenchmarkWriteWithTimeStdlib(b *testing.B) {
 		}
 	}
 }
-
-// --- reader ---------------------------------------------------------------
 
 var benchCSV = strings.Repeat("alpha,beta,gamma,delta,epsilon\n"+
 	"1,2,3,4,5\n"+

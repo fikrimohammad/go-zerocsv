@@ -6,12 +6,9 @@ import (
 	"io"
 )
 
-// Reader reads CSV records with zero allocations per record.
-//
-// The input buffer and the field slice are allocated once in NewReader and
-// reused for the lifetime of the Reader. Read returns records lazily one at
-// a time with zero heap allocations, while ReadAll eagerly reads all remaining
-// records into a slice of owned Records.
+// Reader reads CSV records, reusing its buffers for every record. Read returns
+// one record at a time without allocating. ReadAll returns all remaining
+// records, each with its own copy of the data.
 type Reader struct {
 	r          io.Reader
 	delimiter  byte
@@ -37,23 +34,16 @@ type Reader struct {
 	fieldSpans []fieldSpan // field boundaries recorded by scan, consumed by decode
 }
 
-// fieldSpan describes one field of the record currently being scanned, as a
-// half-open interval [start, end) into buf. closed reports whether the field
-// ends with a genuine closing quote, which is excluded from the decoded value.
+// fieldSpan is the range [start, end) of a field in buf. closed reports
+// whether the range ends with a closing quote, which is not part of the value.
 type fieldSpan struct {
 	start  int
 	end    int
 	closed bool
 }
 
-// scanState is the position of a scan that ran out of data. Resuming from it,
-// rather than from the start of the record, keeps parse time linear in the
-// record size. The offsets are into buf, so fill adjusts them when it moves
-// the data.
-//
-// The position of a closing quote is not part of it: a quote is only known to
-// close a field once the byte after it has arrived, and scan then finishes the
-// field without stopping.
+// scanState is the position of a scan that ran out of data, as offsets into
+// buf. Resuming from it keeps parse time linear in the record size.
 type scanState struct {
 	active     bool
 	pos        int // first byte whose meaning is not yet decided
@@ -61,8 +51,8 @@ type scanState struct {
 	inQuotes   bool
 }
 
-// maxEmptyReads is the number of consecutive reads without data or error
-// after which the Reader gives up, the same limit as package bufio.
+// maxEmptyReads is the number of consecutive reads without data or error after
+// which the Reader returns io.ErrNoProgress.
 const maxEmptyReads = 100
 
 // NewReader returns a Reader that parses CSV records from r, applying opts.
@@ -87,9 +77,9 @@ func NewReader(r io.Reader, opts ...Option) *Reader {
 	return rd
 }
 
-// next parses and returns the fields of the next record, or io.EOF when no
-// records remain. The fields are nil unless a record was read, which includes
-// a record returned together with ErrFieldCount.
+// next returns the fields of the next record, or io.EOF when no records
+// remain. The fields are nil unless a record was read, which includes a record
+// with ErrFieldCount.
 func (r *Reader) next() ([][]byte, error) {
 	if r.err != nil {
 		return nil, r.err
@@ -97,8 +87,7 @@ func (r *Reader) next() ([][]byte, error) {
 	for {
 		recEnd, nlLen, complete, err := r.scan()
 		if err != nil {
-			// A bad quote. Report it without waiting for the rest of its
-			// line, which may not have arrived; the next scan skips it.
+			// The next scan skips the rest of the line.
 			r.start, r.skipLine = recEnd, true
 			r.rowsRead++
 			if r.quoteErr == nil {
@@ -108,7 +97,7 @@ func (r *Reader) next() ([][]byte, error) {
 		}
 		if complete {
 			if recEnd == r.start {
-				// Blank line: skip, like the standard library does.
+				// Skip blank lines.
 				r.start = recEnd + nlLen
 				continue
 			}
@@ -158,15 +147,14 @@ func (r *Reader) Read() (Record, error) {
 	}, err
 }
 
-// ReadAll reads all remaining records from r into a slice of Records.
-// Each Record in the returned slice owns its field data and remains valid
-// indefinitely. A successful call returns err == nil (io.EOF is treated as
-// normal completion).
+// ReadAll reads all remaining records. Each returned Record owns its field
+// data and stays valid. At the end of the input, ReadAll returns a nil error,
+// not io.EOF.
 //
-// If an error (such as ErrFieldCount or a parse error) is encountered,
-// ReadAll stops immediately and returns the records read so far along with
-// the error. This differs from encoding/csv, which returns no records. Unless
-// the error is final (see Read), another call continues after it.
+// ReadAll stops at the first error, including ErrFieldCount, and returns it
+// with the records read so far. This differs from encoding/csv, which returns
+// no records. Unless the error is final (see Read), another call continues
+// after it.
 func (r *Reader) ReadAll() ([]Record, error) {
 	if r.err != nil {
 		return nil, r.err
@@ -187,10 +175,8 @@ func (r *Reader) ReadAll() ([]Record, error) {
 	}
 }
 
-// checkFieldCount enforces the expected fields per record. A positive count
-// requires every record to match it and returns ErrFieldCount otherwise; a
-// zero count is learned from the first record. Blank lines never reach this
-// check because next skips them before decode.
+// checkFieldCount returns ErrFieldCount if n differs from the expected number
+// of fields. If that number is 0, it is set to n.
 func (r *Reader) checkFieldCount(n int) error {
 	if r.fieldsPerRecord > 0 {
 		if n != r.fieldsPerRecord {
@@ -204,8 +190,7 @@ func (r *Reader) checkFieldCount(n int) error {
 
 // Error returns the first error encountered while reading, or nil if none has
 // occurred. A bad quote is still reported after Read has continued past it.
-// io.EOF and ErrFieldCount are not reported here. A Reader configured with an
-// invalid delimiter is failed from the start.
+// io.EOF and ErrFieldCount are not reported.
 func (r *Reader) Error() error {
 	if r.quoteErr != nil {
 		return r.quoteErr
@@ -213,23 +198,22 @@ func (r *Reader) Error() error {
 	return r.err
 }
 
-// FieldsPerRecord returns the expected number of fields per record. It
-// reflects the value configured with WithFieldsPerRecord: with
-// auto-detection (the default) it is 0 until the first record is read, after
-// which it is the field count learned from that record; a negative value
-// means no check is in effect.
+// FieldsPerRecord returns the expected number of fields per record. With
+// auto-detection (the default) it is 0 until the first record is read. A
+// negative value means that no check is made.
 func (r *Reader) FieldsPerRecord() int {
 	return r.fieldsPerRecord
 }
 
-// scan locates the end of the next record starting at r.start, recording the
-// boundary of each field into r.fieldSpans as it goes. It returns the index
-// of the line terminator, the terminator length (1 or 2 for CRLF), and
-// whether a complete record was found. A (false, nil) result means the record
-// spans the current buffer and more data is needed, in which case the next
-// call continues where this one stopped; when eof is set it means no data
-// remains and Read returns io.EOF. With an error, recEnd is a position
-// on the line that has to be skipped.
+// scan finds the end of the next record and stores the boundaries of its
+// fields in r.fieldSpans. It returns the index of the line terminator, its
+// length (2 for CRLF, 0 if the input ends without one), and whether the record
+// is complete.
+//
+// An incomplete result without an error means that more data is needed, and
+// the next call continues where this one stopped. At the end of the input it
+// means that no data remains. With an error, recEnd is a position on the line
+// to skip.
 func (r *Reader) scan() (recEnd, nlLen int, complete bool, err error) {
 	if r.skipLine && !r.skipBadLine() {
 		return 0, 0, false, nil
@@ -252,12 +236,12 @@ func (r *Reader) scan() (recEnd, nlLen int, complete bool, err error) {
 			if c != '"' {
 				if c == '\r' && pos+1 == r.end {
 					if !r.eof {
-						// Only the next read tells whether this is the end of
-						// input, so it must not be skipped yet.
+						// The next read decides whether this '\r' ends the
+						// input.
 						return r.suspend(pos, fieldStart, inQuotes)
 					}
-					// Trailing '\r' at EOF is a stripped terminator, even
-					// inside quotes, matching the standard library.
+					// A '\r' at the end of the input is dropped, even inside
+					// quotes.
 					if r.lazyQuotes {
 						return r.recordField(pos, 1, fieldStart, pos, closedAt == pos-1)
 					}
@@ -266,7 +250,7 @@ func (r *Reader) scan() (recEnd, nlLen int, complete bool, err error) {
 				pos++
 				continue
 			}
-			// Decide what this quote does by peeking at the next byte.
+			// The next byte decides what this quote means.
 			if pos+1 < r.end {
 				switch r.buf[pos+1] {
 				case '"':
@@ -292,8 +276,8 @@ func (r *Reader) scan() (recEnd, nlLen int, complete bool, err error) {
 						return pos, 0, false, ErrQuote
 					}
 					if r.eof {
-						// The '\r' is the last byte of input; the stdlib
-						// strips it, so the quote closes the field.
+						// A '\r' at the end of the input is dropped, so the
+						// quote closes the field.
 						inQuotes = false
 						closedAt = pos
 						pos++
@@ -308,8 +292,8 @@ func (r *Reader) scan() (recEnd, nlLen int, complete bool, err error) {
 					return pos, 0, false, ErrQuote
 				}
 			}
-			// The quote is the last buffered byte; a following byte may still
-			// arrive. At EOF it closes the field.
+			// The quote is the last buffered byte. At the end of the input it
+			// closes the field.
 			if r.eof {
 				inQuotes = false
 				closedAt = pos
@@ -346,8 +330,8 @@ func (r *Reader) scan() (recEnd, nlLen int, complete bool, err error) {
 				pos++ // bare '\r' is a regular byte, not a terminator
 				continue
 			}
-			// '\r' is the last buffered byte; a following '\n' may arrive in
-			// the next chunk. At EOF it is a stripped terminator.
+			// The '\r' is the last buffered byte. At the end of the input it
+			// is dropped.
 			if r.eof {
 				return r.recordField(pos, 1, fieldStart, pos, closedAt == pos-1)
 			}
@@ -359,7 +343,6 @@ func (r *Reader) scan() (recEnd, nlLen int, complete bool, err error) {
 
 	if r.eof {
 		if pos == r.start {
-			// No data at all in this buffer; Read reports io.EOF.
 			return 0, 0, false, nil
 		}
 		if inQuotes {
@@ -373,10 +356,8 @@ func (r *Reader) scan() (recEnd, nlLen int, complete bool, err error) {
 	return r.suspend(pos, fieldStart, inQuotes)
 }
 
-// skipBadLine moves r.start past the rest of a line with a bad quote and
-// reports whether the end of the line was found. Like encoding/csv, only '\n'
-// ends the line. Skipped data is discarded at once, so a long line does not
-// grow the buffer.
+// skipBadLine moves r.start past the next '\n' and reports whether there was
+// one. Otherwise it discards all buffered data.
 func (r *Reader) skipBadLine() bool {
 	i := bytes.IndexByte(r.buf[r.start:r.end], '\n')
 	if i < 0 {
@@ -389,8 +370,8 @@ func (r *Reader) skipBadLine() bool {
 }
 
 // suspend saves the state of a scan that needs more data and returns scan's
-// "incomplete" result. pos must be the first byte whose meaning depends on
-// data that has not arrived yet.
+// incomplete result. pos is the first byte whose meaning depends on data that
+// has not arrived.
 func (r *Reader) suspend(pos, fieldStart int, inQuotes bool) (int, int, bool, error) {
 	r.suspended = scanState{
 		active:     true,
@@ -401,8 +382,7 @@ func (r *Reader) suspend(pos, fieldStart int, inQuotes bool) (int, int, bool, er
 	return 0, 0, false, nil
 }
 
-// shiftScan moves the state of a suspended scan back by n bytes, to match data
-// moved to the front of the buffer.
+// shiftScan moves the offsets of a suspended scan back by n bytes.
 func (r *Reader) shiftScan(n int) {
 	r.suspended.pos -= n
 	r.suspended.fieldStart -= n
@@ -412,16 +392,13 @@ func (r *Reader) shiftScan(n int) {
 	}
 }
 
-// recordSpan records the field buf[fieldStart:pos] into r.fieldSpans. closed
-// reports whether the field ends with a genuine closing quote.
+// recordSpan adds the field buf[fieldStart:pos] to r.fieldSpans.
 func (r *Reader) recordSpan(fieldStart, pos int, closed bool) {
 	r.fieldSpans = append(r.fieldSpans, fieldSpan{start: fieldStart, end: pos, closed: closed})
 }
 
-// recordField records the final field of the record ending at recEnd with a
-// terminator of length nlLen (0 for a final record without a trailing
-// newline) and returns a complete record. A blank line records no fields and
-// is skipped by Read.
+// recordField adds the last field of a record and returns scan's complete
+// result. A blank line adds no field.
 func (r *Reader) recordField(recEnd, nlLen int, fieldStart, pos int, closed bool) (int, int, bool, error) {
 	if pos != fieldStart || len(r.fieldSpans) != 0 {
 		r.recordSpan(fieldStart, pos, closed)
@@ -429,8 +406,7 @@ func (r *Reader) recordField(recEnd, nlLen int, fieldStart, pos int, closed bool
 	return recEnd, nlLen, true, nil
 }
 
-// decode converts the spans recorded by scan into r.fields, decoding quoted
-// fields in place.
+// decode returns the values of the fields found by scan.
 func (r *Reader) decode() [][]byte {
 	r.fields = r.fields[:0]
 	for i := range r.fieldSpans {
@@ -440,9 +416,9 @@ func (r *Reader) decode() [][]byte {
 	return r.fields
 }
 
-// appendField stores the field buf[fstart:fend] as a string view, decoding it
-// in place if it is quoted. stripQuote is true when the field ends with a
-// genuine closing quote (which is therefore excluded from the value).
+// appendField appends the value of the field buf[fstart:fend] to r.fields,
+// decoding a quoted field in place. stripQuote reports whether the field ends
+// with a closing quote.
 func (r *Reader) appendField(fstart, fend int, stripQuote bool) {
 	var s []byte
 	switch {
@@ -456,9 +432,9 @@ func (r *Reader) appendField(fstart, fend int, stripQuote bool) {
 		for src < stop {
 			c := r.buf[src]
 			if c == '"' && src+1 < stop && r.buf[src+1] == '"' {
-				src += 2 // collapsed ""
+				src += 2 // "" becomes "
 			} else if c == '\r' && src+1 < stop && r.buf[src+1] == '\n' {
-				src++ // normalize \r\n to \n, like the standard library
+				src++ // \r\n becomes \n
 				continue
 			} else {
 				src++
@@ -473,9 +449,9 @@ func (r *Reader) appendField(fstart, fend int, stripQuote bool) {
 	r.fields = append(r.fields, s)
 }
 
-// fill moves unprocessed bytes to the front of the buffer and reads more data.
-// An error that arrives together with data is kept in r.readErr, so that the
-// records in that data are returned before the error.
+// fill moves the unprocessed bytes to the front of the buffer and reads more
+// data, growing the buffer if it is full. An error that arrives with data is
+// kept in r.readErr until that data has been parsed.
 func (r *Reader) fill() error {
 	if r.start > 0 {
 		n := copy(r.buf, r.buf[r.start:r.end])
@@ -492,8 +468,6 @@ func (r *Reader) fill() error {
 			r.buf = make([]byte, size)
 		} else {
 			if r.maxBuf > 0 && len(r.buf) >= r.maxBuf {
-				// The current record spans the whole buffer and the cap would
-				// not let it grow any further; it cannot be parsed in memory.
 				return ErrRecordTooLarge
 			}
 			size := len(r.buf) * 2

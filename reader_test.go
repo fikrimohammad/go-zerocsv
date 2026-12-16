@@ -39,7 +39,7 @@ func readRecords(r *Reader) ([][]string, error) {
 
 func readAllStdlib(input string) ([][]string, error) {
 	r := csv.NewReader(strings.NewReader(input))
-	r.FieldsPerRecord = -1 // don't enforce record-length consistency
+	r.FieldsPerRecord = -1
 	var rows [][]string
 	for {
 		rec, err := r.Read()
@@ -56,8 +56,7 @@ func readAllStdlib(input string) ([][]string, error) {
 // compareReaders reads r and std side by side to the end of an input of the
 // given size, continuing after errors, and returns the first difference.
 func compareReaders(r *Reader, std *csv.Reader, size int) error {
-	// Every call but the last consumes at least one byte, so a Reader that
-	// keeps returning the same error runs out of calls.
+	// Every call but the last consumes at least one byte of input.
 	for i := 0; i <= size; i++ {
 		want, wantErr := std.Read()
 		rec, err := r.Read()
@@ -373,8 +372,6 @@ func TestReaderErrorNilAfterCleanEOF(t *testing.T) {
 	}
 }
 
-// --- fields per record -----------------------------------------------------
-
 func TestReadFieldsPerRecordExact(t *testing.T) {
 	rows, err := readAllZerocsv(t, "a,b,c\n1,2,3\n", WithFieldsPerRecord(3))
 	if err != nil {
@@ -501,8 +498,7 @@ func TestReadFieldsPerRecordBlankLines(t *testing.T) {
 }
 
 func TestReadFieldsPerRecordBlankLineDoesNotLearnCount(t *testing.T) {
-	// A file whose first record is mismatched after leading blank lines still
-	// reports the mismatch: the count is learned from the first non-blank row.
+	// The count is learned from the first non-blank row.
 	r := NewReader(strings.NewReader("\na,b,c\n1,2\n"), WithFieldsPerRecord(0))
 
 	rec, err := r.Read()
@@ -523,7 +519,7 @@ func TestReadFieldsPerRecordBlankLineDoesNotLearnCount(t *testing.T) {
 }
 
 func TestReadFieldsPerRecordChunked(t *testing.T) {
-	// Records split across buffer boundaries count fields, not lines.
+	// A quoted field with a line break is split across reads.
 	input := "\"multi\nline\",x\ny,z\n"
 	r := NewReader(iotest.OneByteReader(strings.NewReader(input)), WithFieldsPerRecord(2))
 
@@ -559,7 +555,7 @@ func TestReadFieldsPerRecordEmptyInput(t *testing.T) {
 }
 
 func TestReadFieldsPerRecordNonFatal(t *testing.T) {
-	// ErrFieldCount does not stick: Error() stays nil and reading continues.
+	// Error() stays nil after ErrFieldCount, and reading continues.
 	r := NewReader(strings.NewReader("a,b\nc\n"))
 
 	if _, err := r.Read(); err != nil {
@@ -629,8 +625,7 @@ func TestReadFieldsPerRecordLazyQuotes(t *testing.T) {
 	}
 }
 
-// chunkedReader returns data in fixed-size chunks, forcing the Reader to
-// refill and compact its buffer between records.
+// chunkedReader returns data in fixed-size chunks.
 type chunkedReader struct {
 	data []byte
 	off  int
@@ -654,9 +649,7 @@ func (r *chunkedReader) Read(p []byte) (int, error) {
 }
 
 func TestReaderGrowsBufferForOversizedRecord(t *testing.T) {
-	// A single record larger than the default buffer forces it to grow; once that
-	// record is consumed the high-watermark buffer is retained so subsequent records
-	// parse with zero allocations without memory churn.
+	// The buffer grows for the first record and is reused for the small ones.
 	huge := strings.Repeat("x", 256<<10)
 	var input bytes.Buffer
 	input.WriteString(`"`)
@@ -698,9 +691,7 @@ func TestReaderGrowsBufferForOversizedRecord(t *testing.T) {
 }
 
 func TestReaderMaxBufferSize(t *testing.T) {
-	// A record that fits within the cap parses normally; a record that would
-	// need the buffer to grow past the cap fails with a sticky ErrRecordTooLarge
-	// instead of allocating unbounded memory.
+	// The first record fits into 64 bytes, the second does not.
 	input := strings.Repeat("a", 40) + "\n" + strings.Repeat("b", 70) + "\n" + strings.Repeat("c", 30) + "\n"
 	r := NewReader(&chunkedReader{data: []byte(input), step: 8}, WithMaxBufferSize(64), WithFieldsPerRecord(-1))
 
@@ -826,7 +817,7 @@ type fprResult struct {
 }
 
 func readAllStdlibFPR(input string) fprResult {
-	r := csv.NewReader(strings.NewReader(input)) // FieldsPerRecord defaults to 0
+	r := csv.NewReader(strings.NewReader(input))
 	var res fprResult
 	for {
 		rec, err := r.Read()
@@ -847,7 +838,7 @@ func readAllStdlibFPR(input string) fprResult {
 }
 
 func readAllZerocsvFPR(input string) fprResult {
-	r := NewReader(strings.NewReader(input)) // WithFieldsPerRecord defaults to 0
+	r := NewReader(strings.NewReader(input))
 	var res fprResult
 	for {
 		rec, err := r.Read()
@@ -937,8 +928,6 @@ func TestReaderUTF8AndEmojiContent(t *testing.T) {
 	}
 }
 
-// --- chunked input and read errors -----------------------------------------
-
 func TestReadLargeRecordInSmallChunks(t *testing.T) {
 	const size = 8 << 20
 	in := `"` + strings.Repeat("x", size) + "\",b\n"
@@ -974,9 +963,8 @@ func errorCategory(err error) string {
 	return err.Error()
 }
 
-// TestReadChunkingParity compares random input against encoding/csv while
-// varying how the input is split, so that scans are suspended at every kind of
-// byte and resumed after the buffer has moved or grown.
+// TestReadChunkingParity compares random input with encoding/csv for different
+// read and buffer sizes.
 func TestReadChunkingParity(t *testing.T) {
 	sources := []struct {
 		name string
