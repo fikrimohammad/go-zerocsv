@@ -18,6 +18,9 @@ import (
 // nothing is written for the record. The returned slice is copied and never
 // modified, so it does not have to be based on dst.
 //
+// Implementations must not retain dst. An error stops the Writer: every later
+// Write and Flush returns it.
+//
 // The Writer reuses the memory behind dst, so appending to it does not
 // allocate once the Writer has warmed up. The exception is an implementation
 // that uses more than 4 KB and returns only part of it, or that returns a slice
