@@ -296,11 +296,11 @@ Real-world workloads (such as bank mutation feeds, transaction ledgers, and tele
 
 | Pattern Scenario | Rows Streamed | zerocsv Heap Alloc | zerocsv Allocs | stdlib Heap Alloc | stdlib Allocs | Hot-Path Allocs/Row |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Case 1: Growing Rows (512KB → 524KB)** | 1,000 | 9.0 MB* | 78* | 545.0 MB | 2,097 | **0.00 allocs/row** |
-| **Case 2: Constant Large Rows (640KB)** | 1,000 | 2.7 MB* | 19* | 659.9 MB | 2,089 | **0.00 allocs/row** |
-| **Case 3: Spike Pattern (3KB, 3KB, 640KB)** | 1,000 | 2.7 MB* | 20* | 224.8 MB | 2,047 | **0.00 allocs/row** |
+| **Case 1: Growing Rows (512KB → 524KB)** | 1,000 | 2.1 MB* | 18* | 538.1 MB | 2,049 | **0.00 allocs/row** |
+| **Case 2: Constant Large Rows (640KB)** | 1,000 | 2.1 MB* | 18* | 659.3 MB | 2,086 | **0.00 allocs/row** |
+| **Case 3: Spike Pattern (3KB, 3KB, 640KB)** | 1,000 | 2.1 MB* | 18* | 224.2 MB | 2,044 | **0.00 allocs/row** |
 
-*\*Note: The ~2.7 MB – 9.0 MB in zerocsv stems from the benchmark test generator's template strings before streaming begins. On the hot path, zerocsv retains its high-watermark buffer with strictly 0.00 allocs/record, whereas `encoding/csv` allocates 224 MB – 660 MB of heap strings.*
+*\*Note: The 2.1 MB in zerocsv is its buffer growing once to fit the largest row. After that, zerocsv reuses the buffer with strictly 0.00 allocs/record, whereas `encoding/csv` allocates 224 MB – 659 MB of heap strings.*
 
 #### 2. Writing 1,000 Rows with Large Payload Spikes (512KB – 640KB)
 
