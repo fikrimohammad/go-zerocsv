@@ -1,0 +1,53 @@
+name: Benchmark
+
+on:
+  workflow_dispatch:
+    inputs:
+      rounds:
+        description: Number of rounds for each case
+        type: number
+        default: 10
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    name: Compare with encoding/csv (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26'
+          cache: true
+      - name: Test
+        run: go test -count=1 ./...
+      - name: Compare
+        shell: bash # fails the step if go test fails, despite the pipe
+        env:
+          ROUNDS: ${{ inputs.rounds }}
+        run: |
+          {
+            go version
+            lscpu | grep -E '^(Architecture|Model name):'
+          } | tee results.txt
+          go test ./benchmark -run 'TestCompare$' -compare "$ROUNDS" -benchtime 200ms -timeout 0 -v |
+            grep -v -E '^ *(---|===)' | tee -a results.txt
+      - name: Show the results in the summary
+        if: always()
+        run: |
+          {
+            echo '```'
+            cat results.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -2,9 +2,7 @@ package benchmark_test
 
 import (
 	"bytes"
-	"encoding/csv"
 	"io"
-	"strconv"
 	"strings"
 	"testing"
 
@@ -16,9 +14,9 @@ var rowPatterns = []struct {
 	name    string
 	sizesKB []int
 }{
-	{"Case1_Growing_512KB_to_524KB", []int{512, 513, 514, 515, 516, 517, 518, 519, 520, 521, 522, 523, 524}},
-	{"Case2_Constant_640KB", []int{640}},
-	{"Case3_Spike_3KB_3KB_640KB", []int{3, 3, 640}},
+	{"growing_512KB_to_524KB", []int{512, 513, 514, 515, 516, 517, 518, 519, 520, 521, 522, 523, 524}},
+	{"constant_640KB", []int{640}},
+	{"spike_3KB_3KB_640KB", []int{3, 3, 640}},
 }
 
 // patternRows returns one CSV row of each size, including its newline.
@@ -66,67 +64,6 @@ func (r *rowReader) Read(p []byte) (int, error) {
 		return 0, io.EOF
 	}
 	return n, nil
-}
-
-// BenchmarkReaderPattern1000 reads 1,000 rows of each pattern.
-func BenchmarkReaderPattern1000(b *testing.B) {
-	for _, p := range rowPatterns {
-		rows := patternRows(p.sizesKB)
-		b.Run(p.name+"/zerocsv_1000", func(b *testing.B) {
-			b.ReportAllocs()
-			for i := 0; i < b.N; i++ {
-				readZerocsv(&rowReader{rows: rows, total: 1000})
-			}
-		})
-		b.Run(p.name+"/stdlib_1000", func(b *testing.B) {
-			b.ReportAllocs()
-			for i := 0; i < b.N; i++ {
-				readStdlib(&rowReader{rows: rows, total: 1000}, false)
-			}
-		})
-	}
-}
-
-// BenchmarkWriterPattern1000 writes 1,000 rows of each pattern.
-func BenchmarkWriterPattern1000(b *testing.B) {
-	for _, p := range rowPatterns {
-		fields := patternFields(p.sizesKB)
-		b.Run(p.name+"/zerocsv_1000", func(b *testing.B) {
-			cols := make([]zerocsv.Column, 2)
-			b.ReportAllocs()
-			for i := 0; i < b.N; i++ {
-				w := zerocsv.NewWriter(io.Discard)
-				for row := 0; row < 1000; row++ {
-					cols[0] = zerocsv.ColumnInt(row)
-					cols[1] = zerocsv.ColumnString(fields[row%len(fields)])
-					if err := w.Write(cols...); err != nil {
-						b.Fatal(err)
-					}
-				}
-				if err := w.Flush(); err != nil {
-					b.Fatal(err)
-				}
-			}
-		})
-		b.Run(p.name+"/stdlib_1000", func(b *testing.B) {
-			record := make([]string, 2)
-			b.ReportAllocs()
-			for i := 0; i < b.N; i++ {
-				w := csv.NewWriter(io.Discard)
-				for row := 0; row < 1000; row++ {
-					record[0] = strconv.Itoa(row)
-					record[1] = fields[row%len(fields)]
-					if err := w.Write(record); err != nil {
-						b.Fatal(err)
-					}
-				}
-				w.Flush()
-				if err := w.Error(); err != nil {
-					b.Fatal(err)
-				}
-			}
-		})
-	}
 }
 
 // The tests below measure one whole pattern per run, because AllocsPerRun
