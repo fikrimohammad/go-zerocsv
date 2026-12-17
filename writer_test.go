@@ -256,6 +256,44 @@ func TestFieldNeedsQuotes(t *testing.T) {
 	}
 }
 
+// TestWriteQuotingPositions checks every length up to 40 with a special byte
+// at every position, for a string that starts with each class of byte.
+func TestWriteQuotingPositions(t *testing.T) {
+	for _, comma := range []byte{',', 'k', ' ', '\\', '\t', 0x7f, 1} {
+		var out bytes.Buffer
+		w := NewWriter(&out, WithDelimiter(comma))
+		for length := 0; length <= 40; length++ {
+			for pos := 0; pos <= length; pos++ {
+				for _, c := range []byte{comma, '"', '\r', '\n', ' ', '\t', '\\', '.', 0, 0x7f, 0x80, 0xc2, 0xff, comma ^ 0x80, comma + 1, comma - 1} {
+					field := []byte(strings.Repeat("a", length))
+					if pos < length {
+						field[pos] = c
+					}
+					want := length > 0 && (bytes.IndexByte(field, comma) >= 0 ||
+						bytes.ContainsAny(field, "\"\r\n") || field[0] == ' ' || field[0] == '\t')
+					if got := fieldNeedsQuotes(string(field), comma); got != want {
+						t.Fatalf("fieldNeedsQuotes(%q, %q) = %v, want %v", field, comma, got, want)
+					}
+					text := string(field)
+					if want {
+						text = `"` + strings.ReplaceAll(text, `"`, `""`) + `"`
+					}
+					out.Reset()
+					if err := w.Write(ColumnBytes(field)); err != nil {
+						t.Fatal(err)
+					}
+					if err := w.Flush(); err != nil {
+						t.Fatal(err)
+					}
+					if got := out.String(); got != text+"\n" {
+						t.Fatalf("delimiter %q: field %q was written as %q, want %q", comma, field, got, text)
+					}
+				}
+			}
+		}
+	}
+}
+
 func TestWriteCustomComma(t *testing.T) {
 	var buf bytes.Buffer
 	w := NewWriter(&buf, WithDelimiter('\t'))
@@ -417,6 +455,27 @@ func TestWriteWithBufioUnderlying(t *testing.T) {
 	}
 }
 
+func TestWriteSharedBufioOrder(t *testing.T) {
+	var buf bytes.Buffer
+	shared := bufio.NewWriter(&buf)
+	w := NewWriter(shared)
+	if err := w.Write(ColumnString("a"), ColumnInt(1)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := shared.WriteString("# note\n"); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Write(ColumnString("b"), ColumnInt(2)); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := buf.String(), "a,1\n# note\nb,2\n"; got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+}
+
 func TestWriteZeroAllocs(t *testing.T) {
 	stringCols := []Column{ColumnString("alpha"), ColumnString("beta"), ColumnString("gamma")}
 	mixedCols := []Column{ColumnString("alpha"), ColumnInt(42), ColumnFloat64(3.14), ColumnBool(true)}
@@ -462,18 +521,21 @@ func TestWriteZeroAllocsBufioUnderlying(t *testing.T) {
 }
 
 func TestFirstWriteZeroAllocs(t *testing.T) {
-	cols := []Column{ColumnInt(42), ColumnFloat64(3.14), ColumnBytes([]byte("raw-bytes")), ColumnBool(true)}
-	w := NewWriter(io.Discard)
+	cols := []Column{ColumnString("text"), ColumnString(`a "quoted", text`), ColumnInt(42), ColumnFloat64(3.14),
+		ColumnBytes([]byte("raw-bytes")), ColumnBool(true)}
+	for _, delim := range []byte{',', '4'} {
+		w := NewWriter(io.Discard, WithDelimiter(delim))
 
-	runtime.GC()
-	var m0, m1 runtime.MemStats
-	runtime.ReadMemStats(&m0)
-	if err := w.Write(cols...); err != nil {
-		t.Fatalf("Write: %v", err)
-	}
-	runtime.ReadMemStats(&m1)
-	if got := m1.Mallocs - m0.Mallocs; got != 0 {
-		t.Fatalf("first Write allocated %d times, want 0", got)
+		runtime.GC()
+		var m0, m1 runtime.MemStats
+		runtime.ReadMemStats(&m0)
+		if err := w.Write(cols...); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+		runtime.ReadMemStats(&m1)
+		if got := m1.Mallocs - m0.Mallocs; got != 0 {
+			t.Errorf("delimiter %q: first Write allocated %d times, want 0", delim, got)
+		}
 	}
 }
 
@@ -727,38 +789,84 @@ func FuzzWriterFieldCount(f *testing.F) {
 	})
 }
 
+// writeSizes records the size of every call to Write.
+type writeSizes []int
+
+func (s *writeSizes) Write(p []byte) (int, error) {
+	*s = append(*s, len(p))
+	return len(p), nil
+}
+
 func TestWriterWithBufferSize(t *testing.T) {
-	var buf bytes.Buffer
-
-	// Custom buffer size
-	w := NewWriter(&buf, WithBufferSize(64<<10))
-	if w.w.Size() != 64<<10 {
-		t.Fatalf("w.w.Size() = %d, want %d", w.w.Size(), 64<<10)
+	cases := []struct {
+		name string
+		opts []Option
+		want int // bytes collected before they are passed on
+	}{
+		{"default", nil, DefaultBufferSize},
+		{"custom", []Option{WithBufferSize(64 << 10)}, 64 << 10},
+		{"non-positive", []Option{WithBufferSize(-1)}, DefaultBufferSize},
+		{"custom above the limit", []Option{WithBufferSize(64 << 10), WithMaxBufferSize(16 << 10)}, 16 << 10},
+		{"default above the limit", []Option{WithMaxBufferSize(1024)}, 1024},
+	}
+	for _, c := range cases {
+		// A smaller *bufio.Writer is not used as the buffer.
+		for _, small := range []bool{false, true} {
+			var sizes writeSizes
+			var out io.Writer = &sizes
+			if small {
+				out = bufio.NewWriterSize(&sizes, 16)
+			}
+			w := NewWriter(out, c.opts...)
+			for n := 0; n < c.want; n += 2 {
+				if len(sizes) != 0 {
+					t.Fatalf("%s: output after %d bytes, want %d", c.name, n, c.want)
+				}
+				if err := w.Write(ColumnString("a")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if len(sizes) != 1 || sizes[0] != c.want {
+				t.Errorf("%s: got writes of %v bytes, want one of %d", c.name, sizes, c.want)
+			}
+		}
 	}
 
-	// Non-positive buffer size defaults to DefaultBufferSize (4096)
-	w2 := NewWriter(&buf, WithBufferSize(-1))
-	if w2.w.Size() != DefaultBufferSize {
-		t.Fatalf("w2.w.Size() = %d, want %d", w2.w.Size(), DefaultBufferSize)
+	// A *bufio.Writer that is large enough holds the records itself.
+	bw := bufio.NewWriterSize(io.Discard, 64<<10)
+	w := NewWriter(bw, WithBufferSize(64<<10))
+	if err := w.Write(ColumnString("a")); err != nil {
+		t.Fatal(err)
 	}
-
-	// BufferSize capped at maxBuf if WithMaxBufferSize is configured
-	w4 := NewWriter(&buf, WithBufferSize(64<<10), WithMaxBufferSize(16<<10))
-	if w4.w.Size() != 16<<10 {
-		t.Fatalf("w4.w.Size() = %d, want %d", w4.w.Size(), 16<<10)
+	if got := bw.Buffered(); got != 2 {
+		t.Errorf("the caller's buffer holds %d bytes, want 2", got)
 	}
+}
 
-	// Default buffer size capped at maxBuf if maxBuf is smaller than default (4096)
-	w5 := NewWriter(&buf, WithMaxBufferSize(1024))
-	if w5.w.Size() != 1024 {
-		t.Fatalf("w5.w.Size() = %d, want %d", w5.w.Size(), 1024)
+// shortWriter accepts one byte less than it is given, without an error.
+type shortWriter struct{ calls int }
+
+func (s *shortWriter) Write(p []byte) (int, error) {
+	s.calls++
+	return len(p) - 1, nil
+}
+
+func TestWriteShortWrite(t *testing.T) {
+	var out shortWriter
+	w := NewWriter(&out)
+	if err := w.Write(ColumnString("a")); err != nil {
+		t.Fatal(err)
 	}
-
-	// Reusing existing *bufio.Writer if size matches or exceeds
-	bw := bufio.NewWriterSize(&buf, 128<<10)
-	w3 := NewWriter(bw, WithBufferSize(64<<10))
-	if w3.w != bw {
-		t.Fatalf("expected existing *bufio.Writer to be reused directly")
+	for i := 0; i < 2; i++ {
+		if err := w.Flush(); err != io.ErrShortWrite {
+			t.Errorf("Flush() = %v, want %v", err, io.ErrShortWrite)
+		}
+	}
+	if err := w.Write(ColumnString("a")); err != io.ErrShortWrite {
+		t.Errorf("Write() = %v, want %v", err, io.ErrShortWrite)
+	}
+	if out.calls != 1 {
+		t.Errorf("wrote %d times, want 1: output must not be repeated after an error", out.calls)
 	}
 }
 
@@ -847,9 +955,60 @@ func TestWriteTypedColumnsParity(t *testing.T) {
 				t.Fatalf("delimiter %q: got %q, want %q", delim, got.String(), want.String())
 			}
 
-			if size := w.recordSize(cols); size != got.Len() {
-				t.Fatalf("delimiter %q: recordSize() = %d, want %d for %q", delim, size, got.Len(), got.String())
+			// The limit applies to the exact size of the record.
+			size := got.Len()
+			if err := NewWriter(io.Discard, WithDelimiter(delim), WithMaxBufferSize(size)).Write(cols...); err != nil {
+				t.Fatalf("delimiter %q, limit %d: Write() = %v for %q", delim, size, err, got.String())
 			}
+			if err := NewWriter(io.Discard, WithDelimiter(delim), WithMaxBufferSize(size-1)).Write(cols...); err != ErrRecordTooLarge {
+				t.Fatalf("delimiter %q, limit %d: Write() = %v, want %v for %q", delim, size-1, err, ErrRecordTooLarge, got.String())
+			}
+		}
+	}
+}
+
+// TestWriteManyRecordsParity writes enough records of random size to fill and
+// grow the buffer at many different positions.
+func TestWriteManyRecordsParity(t *testing.T) {
+	rng := rand.New(rand.NewSource(1))
+	const alphabet = "abcdefghijklmnopqrstuvwxyz0123456789 ,\"\n\r\\.\u00a0\u00e9"
+	for round := 0; round < 60; round++ {
+		var got, want bytes.Buffer
+		var out io.Writer = &got
+		buffered := bufio.NewWriterSize(&got, 512)
+		if round%2 == 1 {
+			out = buffered
+		}
+		w := NewWriter(out, WithBufferSize(1+rng.Intn(3000)/(1+round%7)), WithFieldsPerRecord(-1))
+		std := csv.NewWriter(&want)
+		for n := 0; n < 300; n++ {
+			fields := make([]string, 1+rng.Intn(12))
+			cols := make([]Column, len(fields))
+			for i := range fields {
+				size := rng.Intn(10)
+				if rng.Intn(40) == 0 {
+					size = rng.Intn(2000)
+				}
+				start := rng.Intn(len(alphabet))
+				text := strings.Repeat(alphabet, size/len(alphabet)+2)[start : start+size]
+				fields[i], cols[i] = text, ColumnString(text)
+			}
+			if err := w.Write(cols...); err != nil {
+				t.Fatal(err)
+			}
+			if err := std.Write(fields); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := w.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		if err := buffered.Flush(); err != nil { // not flushed by w if it is smaller than w's buffer
+			t.Fatal(err)
+		}
+		std.Flush()
+		if !bytes.Equal(got.Bytes(), want.Bytes()) {
+			t.Fatalf("round %d: the output differs from encoding/csv", round)
 		}
 	}
 }
@@ -971,6 +1130,19 @@ func TestWriteQuotedAndCustomZeroAllocs(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+func TestWriteLongValuerZeroAllocs(t *testing.T) {
+	long := strings.Repeat("v", 10*maxValuerRoom)
+	v := valuerFunc(func(dst []byte) ([]byte, error) { return append(dst, long...), nil })
+	w := NewWriter(io.Discard)
+	if got := testing.AllocsPerRun(100, func() {
+		if err := w.Write(ColumnValuer(v)); err != nil {
+			t.Fatal(err)
+		}
+	}); got != 0 {
+		t.Errorf("got %v allocs per record, want 0", got)
 	}
 }
 

@@ -22,8 +22,8 @@ type options struct {
 	bufSize         int
 }
 
-func defaultOptions() *options {
-	return &options{
+func defaultOptions() options {
+	return options{
 		delimiter: DefaultDelimiter,
 		bufSize:   DefaultBufferSize,
 	}
@@ -94,9 +94,10 @@ func WithFieldsPerRecord(n int) Option {
 	}
 }
 
-// WithMaxBufferSize limits the buffer of the Writer or Reader to n bytes. Read
-// and Write return ErrRecordTooLarge for a larger record. A non-positive n
-// means no limit (the default).
+// WithMaxBufferSize limits each record to n bytes. Read and Write return
+// ErrRecordTooLarge for a larger record. The buffer of the Reader never grows
+// beyond n bytes. The Writer can use more than n bytes while it adds the field
+// that exceeds the limit. A non-positive n means no limit (the default).
 func WithMaxBufferSize(n int) Option {
 	return func(o *options) {
 		o.maxBuf = n
