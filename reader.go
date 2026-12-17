@@ -8,16 +8,11 @@ import (
 
 // Reader reads CSV records, reusing its buffers for every record. Read returns
 // one record at a time without allocating. ReadAll returns all remaining
-// records, each with its own copy of the data.
+// records, which stay valid.
 type Reader struct {
-	r          io.Reader
-	delimiter  byte
-	lazyQuotes bool
-
-	fieldsPerRecord int // expected fields per record; see WithFieldsPerRecord
-	maxBuf          int // buffer size cap; see WithMaxBufferSize
-	bufSize         int // initial buffer size; see WithBufferSize
-	rowsRead        int // rows read so far, including bad ones; backs IsFirst
+	options  // if fieldsPerRecord is 0, the first record sets it
+	r        io.Reader
+	rowsRead int // rows read so far, including bad ones; backs IsFirst
 
 	buf   []byte // reusable input buffer
 	start int    // first unprocessed byte
@@ -32,6 +27,7 @@ type Reader struct {
 	quoteErr   error       // first bad quote; reading continues after it
 	fields     [][]byte    // reused field views
 	fieldSpans []fieldSpan // field boundaries recorded by scan, consumed by decode
+	escapes    []escape    // fields that scanFast has to decode
 }
 
 // fieldSpan is the range [start, end) of a field in buf. closed reports
@@ -40,6 +36,12 @@ type fieldSpan struct {
 	start  int
 	end    int
 	closed bool
+}
+
+// escape locates the first escaped quote or '\r' in the value of a field.
+type escape struct {
+	field  int // index in Reader.fields
+	offset int // index in the field
 }
 
 // scanState is the position of a scan that ran out of data, as offsets into
@@ -59,19 +61,11 @@ const maxEmptyReads = 100
 // An invalid delimiter marks the Reader as failed; Read, ReadAll and Error
 // report the error.
 func NewReader(r io.Reader, opts ...Option) *Reader {
-	o := defaultOptions()
+	rd := &Reader{options: defaultOptions(), r: r}
 	for _, opt := range opts {
-		opt(&o)
+		opt(&rd.options)
 	}
-	rd := &Reader{
-		r:               r,
-		delimiter:       o.delimiter,
-		lazyQuotes:      o.lazyQuotes,
-		fieldsPerRecord: o.fieldsPerRecord,
-		maxBuf:          o.maxBuf,
-		bufSize:         o.bufSize,
-	}
-	if !validDelim(o.delimiter) {
+	if !validDelim(rd.delimiter) {
 		rd.err = ErrInvalidDelim
 	}
 	return rd
@@ -85,6 +79,22 @@ func (r *Reader) next() ([][]byte, error) {
 		return nil, r.err
 	}
 	for {
+		if !r.suspended.active && (!r.skipLine || r.skipBadLine()) {
+			result := r.scanFast()
+			if result == fastDone {
+				r.rowsRead++
+				return r.fields, r.checkFieldCount(len(r.fields))
+			}
+			// A record that starts at the front of the buffer is left to scan,
+			// which can continue where it stopped.
+			if result == fastIncomplete && (r.start > 0 || r.end == 0) && !r.eof && r.readErr == nil {
+				if err := r.fill(); err != nil {
+					r.err = err
+					return nil, err
+				}
+				continue
+			}
+		}
 		recEnd, nlLen, complete, err := r.scan()
 		if err != nil {
 			// The next scan skips the rest of the line.
@@ -147,9 +157,8 @@ func (r *Reader) Read() (Record, error) {
 	}, err
 }
 
-// ReadAll reads all remaining records. Each returned Record owns its field
-// data and stays valid. At the end of the input, ReadAll returns a nil error,
-// not io.EOF.
+// ReadAll reads all remaining records. The returned Records stay valid. At the
+// end of the input, ReadAll returns a nil error, not io.EOF.
 //
 // ReadAll stops at the first error, including ErrFieldCount, and returns it
 // with the records read so far. This differs from encoding/csv, which returns
@@ -160,6 +169,7 @@ func (r *Reader) ReadAll() ([]Record, error) {
 		return nil, r.err
 	}
 	var records []Record
+	var store recordStore
 	for {
 		rec, err := r.Read()
 		if err != nil {
@@ -167,11 +177,11 @@ func (r *Reader) ReadAll() ([]Record, error) {
 				return records, nil
 			}
 			if errors.Is(err, ErrFieldCount) {
-				records = append(records, rec.clone())
+				records = append(records, store.add(rec))
 			}
 			return records, err
 		}
-		records = append(records, rec.clone())
+		records = append(records, store.add(rec))
 	}
 }
 
@@ -247,7 +257,13 @@ func (r *Reader) scan() (recEnd, nlLen int, complete bool, err error) {
 					}
 					return pos, 0, false, ErrQuote
 				}
-				pos++
+				pos = indexQuote(r.buf[:r.end], pos)
+				if pos == r.end {
+					pos-- // the last byte can be a '\r'
+					if r.buf[pos] != '\r' {
+						pos++
+					}
+				}
 				continue
 			}
 			// The next byte decides what this quote means.
@@ -337,7 +353,10 @@ func (r *Reader) scan() (recEnd, nlLen int, complete bool, err error) {
 			}
 			return r.suspend(pos, fieldStart, inQuotes)
 		default:
-			pos++
+			pos = indexSpecial(r.buf[:r.end], pos, r.delimiter)
+			if r.buf[pos-1] == '\r' {
+				pos--
+			}
 		}
 	}
 
@@ -420,31 +439,13 @@ func (r *Reader) decode() [][]byte {
 // decoding a quoted field in place. stripQuote reports whether the field ends
 // with a closing quote.
 func (r *Reader) appendField(fstart, fend int, stripQuote bool) {
-	var s []byte
-	switch {
-	case fstart < fend && r.buf[fstart] == '"':
-		src := fstart + 1
-		stop := fend
+	s := r.buf[fstart:fend]
+	if len(s) > 0 && s[0] == '"' {
+		s = s[1:]
 		if stripQuote {
-			stop--
+			s = s[:len(s)-1]
 		}
-		dst := fstart
-		for src < stop {
-			c := r.buf[src]
-			if c == '"' && src+1 < stop && r.buf[src+1] == '"' {
-				src += 2 // "" becomes "
-			} else if c == '\r' && src+1 < stop && r.buf[src+1] == '\n' {
-				src++ // \r\n becomes \n
-				continue
-			} else {
-				src++
-			}
-			r.buf[dst] = c
-			dst++
-		}
-		s = r.buf[fstart:dst]
-	case fstart < fend:
-		s = r.buf[fstart:fend]
+		s = unescape(s, 0)
 	}
 	r.fields = append(r.fields, s)
 }

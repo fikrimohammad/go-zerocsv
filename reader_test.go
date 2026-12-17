@@ -807,6 +807,28 @@ func FuzzReaderConformance(f *testing.F) {
 	})
 }
 
+// FuzzReaderBuffering compares reading with any buffer size and read size with
+// encoding/csv.
+func FuzzReaderBuffering(f *testing.F) {
+	for i, s := range conformanceSeeds {
+		f.Add([]byte(s), uint16(i), uint8(i), i%2 == 0)
+	}
+	f.Add([]byte("a,b\n"+strings.Repeat("long ", 40)+",\"q\"\"uoted\",c\n"), uint16(64), uint8(50), false)
+	f.Fuzz(func(t *testing.T, data []byte, bufSize uint16, readSize uint8, lazy bool) {
+		std := csv.NewReader(bytes.NewReader(data))
+		std.FieldsPerRecord = -1
+		std.LazyQuotes = lazy
+		opts := []Option{WithFieldsPerRecord(-1), WithBufferSize(1 + int(bufSize))}
+		if lazy {
+			opts = append(opts, WithLazyQuotes())
+		}
+		r := NewReader(&chunkedReader{data: data, step: 1 + int(readSize)}, opts...)
+		if err := compareReaders(r, std, len(data)); err != nil {
+			t.Fatalf("lazy=%v, buffer %d, reads of %d, input %q: %v", lazy, 1+int(bufSize), 1+int(readSize), data, err)
+		}
+	})
+}
+
 // fprResult is the outcome of reading with field-count checking enabled: one
 // row (and its nil-or-ErrFieldCount error) per record, plus the first fatal
 // error, if any.
@@ -928,21 +950,58 @@ func TestReaderUTF8AndEmojiContent(t *testing.T) {
 	}
 }
 
+// TestReadLargeRecordInSmallChunks checks that parse time is linear for records
+// that need many reads.
 func TestReadLargeRecordInSmallChunks(t *testing.T) {
-	const size = 8 << 20
-	in := `"` + strings.Repeat("x", size) + "\",b\n"
-	r := NewReader(&chunkedReader{data: []byte(in), step: 1400})
+	tests := []struct {
+		name, input   string
+		fields, total int // number of fields and their total size
+	}{
+		{"one long field", `"` + strings.Repeat("x", 8<<20) + "\",b\n", 2, 8<<20 + 1},
+		{"short fields", strings.Repeat("ab,", 2<<20) + "\n", 2<<20 + 1, 4 << 20},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := NewReader(&chunkedReader{data: []byte(tt.input), step: 1400})
+			start := time.Now()
+			rec, err := r.Read()
+			if err != nil {
+				t.Fatalf("Read() err = %v", err)
+			}
+			if elapsed := time.Since(start); elapsed > 3*time.Second {
+				t.Errorf("Read() took %v, want under 3s: parse time is not linear", elapsed)
+			}
+			total := 0
+			for i := 0; i < rec.Len(); i++ {
+				total += len(rec.field(i))
+			}
+			if rec.Len() != tt.fields || total != tt.total {
+				t.Errorf("got %d fields of %d bytes, want %d of %d", rec.Len(), total, tt.fields, tt.total)
+			}
+		})
+	}
+}
 
+// TestReadLargeBufferedRecord checks that parse time is linear for a large
+// record that is completely buffered.
+func TestReadLargeBufferedRecord(t *testing.T) {
+	const fields = 80000
+	long := strings.Repeat("x", 100)
+	in := "first\n" + strings.Repeat(long+`,"q",`, fields) + "last\n"
+	r := NewReader(strings.NewReader(in), WithBufferSize(len(in)+1), WithFieldsPerRecord(-1))
+	if _, err := r.Read(); err != nil {
+		t.Fatal(err)
+	}
 	start := time.Now()
 	rec, err := r.Read()
 	if err != nil {
-		t.Fatalf("Read() err = %v", err)
+		t.Fatal(err)
 	}
-	if elapsed := time.Since(start); elapsed > 5*time.Second {
-		t.Errorf("Read() took %v, want under 5s: parse time is not linear", elapsed)
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Errorf("Read() took %v, want under 2s: parse time is not linear", elapsed)
 	}
-	if rec.Len() != 2 || len(rec.fields[0]) != size || string(rec.fields[1]) != "b" {
-		t.Errorf("got %d fields, first of %d bytes", rec.Len(), len(rec.fields[0]))
+	if rec.Len() != 2*fields+1 || rec.String(2*fields-2) != long || rec.String(2*fields-1) != "q" || rec.String(2*fields) != "last" {
+		t.Errorf("got %d fields, want %d", rec.Len(), 2*fields+1)
 	}
 }
 
@@ -1002,6 +1061,149 @@ func TestReadChunkingParity(t *testing.T) {
 	}
 }
 
+func TestSearchHelpers(t *testing.T) {
+	// 0x2d, 0x0b and 0x23 differ from ',', '\n' and '"' in the lowest bit; the
+	// bytes above 0x7f differ in the highest bit.
+	others := []byte{'a', 0, '-', 0x0b, '#', '\r', 0x7f, 0x80, 0xff, ',' | 0x80, '"' | 0x80, '\n' | 0x80}
+	index := func(b []byte, i int, chars string) int {
+		if n := bytes.IndexAny(b[i:], chars); n >= 0 {
+			return i + n
+		}
+		return len(b)
+	}
+	for _, other := range others {
+		for length := 0; length <= 40; length++ {
+			for pos := 0; pos <= length; pos++ {
+				for _, c := range []byte(",\"\n") {
+					b := bytes.Repeat([]byte{other}, length)
+					if pos < length {
+						b[pos] = c
+					}
+					for i := 0; i <= length; i += 1 + length/8 {
+						if got, want := indexQuote(b, i), index(b, i, `"`); got != want {
+							t.Fatalf("indexQuote(%q, %d) = %d, want %d", b, i, got, want)
+						}
+						if got, want := indexSpecial(b, i, ','), index(b, i, ",\"\n"); got != want {
+							t.Fatalf("indexSpecial(%q, %d) = %d, want %d", b, i, got, want)
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+// TestUnescape compares unescape and closingQuote with the decoding rules for
+// every text of up to 10 bytes, at different positions in a word.
+func TestUnescape(t *testing.T) {
+	const alphabet = "\"\r\na"
+	for length := 0; length <= 10; length++ {
+		total := 1
+		for i := 0; i < length; i++ {
+			total *= len(alphabet)
+		}
+		for n := 0; n < total; n++ {
+			text := make([]byte, length)
+			for i, k := 0, n; i < length; i, k = i+1, k/len(alphabet) {
+				text[i] = alphabet[k%len(alphabet)]
+			}
+			prefix := strings.Repeat("p", n%9)
+			in := prefix + string(text)
+
+			var want []byte
+			end, pair := len(in), -1
+			for i := 0; i < len(in); i++ {
+				if i+1 < len(in) && (in[i:i+2] == `""` || in[i:i+2] == "\r\n") {
+					i++
+				}
+				want = append(want, in[i])
+			}
+			for i := 0; i < len(in); i++ {
+				if in[i] != '"' {
+					continue
+				}
+				if i+1 == len(in) || in[i+1] != '"' {
+					end = i
+					break
+				}
+				if pair < 0 {
+					pair = i
+				}
+				i++
+			}
+			if pair < 0 {
+				pair = end
+			}
+
+			if gotEnd, gotPair := closingQuote([]byte(in), 0); gotEnd != end || gotPair != pair {
+				t.Fatalf("closingQuote(%q) = %d, %d, want %d, %d", in, gotEnd, gotPair, end, pair)
+			}
+			if got := unescape([]byte(in), len(prefix)); string(got) != string(want) {
+				t.Fatalf("unescape(%q) = %q, want %q", in, got, want)
+			}
+		}
+	}
+}
+
+// randomReader returns data in chunks of random size, up to max bytes.
+type randomReader struct {
+	data string
+	rng  *rand.Rand
+	max  int
+}
+
+func (r *randomReader) Read(p []byte) (int, error) {
+	if len(r.data) == 0 {
+		return 0, io.EOF
+	}
+	n := 1 + r.rng.Intn(r.max)
+	if n < len(p) {
+		p = p[:n]
+	}
+	n = copy(p, r.data)
+	r.data = r.data[n:]
+	return n, nil
+}
+
+// TestReadRandomParity compares random input, including bad rows and long
+// fields, with encoding/csv for random read and buffer sizes.
+func TestReadRandomParity(t *testing.T) {
+	tokens := []string{
+		"a", "bc", "0123456789", " ", "\x00", "\u00e9", ",", ",", ",", `"`, `"`, `""`, "\n", "\r\n", "\r",
+		"\"x,y\"", "\"q\"\"r\",", "\"ab\r\ncd\"\n", "\"\r\",", "\"\"\"\"\n",
+		strings.Repeat("plain text ", 9), strings.Repeat("z", 300),
+		`"` + strings.Repeat("long, quoted\r\n", 12) + `"`,
+		`"` + strings.Repeat(`esc ""aped"" `, 14) + strings.Repeat("w", 90) + `",`,
+	}
+	rng := rand.New(rand.NewSource(7))
+	for i := 0; i < 60000; i++ {
+		var sb strings.Builder
+		for n := rng.Intn(14); n >= 0; n-- {
+			sb.WriteString(tokens[rng.Intn(len(tokens))])
+		}
+		in, lazy := sb.String(), i%3 == 0
+		bufSize, readSize := 1+rng.Intn(64), 1+rng.Intn(40)
+		if i%2 == 0 {
+			bufSize *= 20
+		}
+		if i%5 == 0 {
+			readSize *= 50
+		}
+
+		std := csv.NewReader(strings.NewReader(in))
+		std.FieldsPerRecord = -1
+		std.LazyQuotes = lazy
+		opts := []Option{WithFieldsPerRecord(-1), WithBufferSize(bufSize)}
+		if lazy {
+			opts = append(opts, WithLazyQuotes())
+		}
+		r := NewReader(&randomReader{data: in, rng: rng, max: readSize}, opts...)
+		if err := compareReaders(r, std, len(in)); err != nil {
+			t.Fatalf("lazy=%v, buffer %d, reads up to %d, input %q: %v", lazy, bufSize, readSize, in, err)
+		}
+	}
+}
+
 func TestReadErrorWithData(t *testing.T) {
 	errRead := errors.New("read failed")
 	tests := []struct {
@@ -1041,6 +1243,60 @@ func TestReadErrorWithData(t *testing.T) {
 		})
 	}
 }
+
+// TestReadReportsBufferedDataFirst checks that a complete record or a bad quote
+// in the first read is reported before the source is read again.
+func TestReadReportsBufferedDataFirst(t *testing.T) {
+	errRead := errors.New("read failed")
+	tests := []struct {
+		name, input string
+		opts        []Option
+		want        []string // one entry per call to Read: a record or an error
+	}{
+		{"one record", "a,b\n", nil, []string{"a|b"}},
+		{"two records", "a,b\nc,d\n", nil, []string{"a|b", "c|d"}},
+		{"record before an incomplete one", "a,b\nc,d\ne,", nil, []string{"a|b", "c|d"}},
+		{"quoted record", "a\n\"b\nc\"\r\n", nil, []string{"a", "b\nc"}},
+		{"short bare quote", "x\"y", nil, []string{"bare quote"}},
+		{"bare quote after a record", "a,b\nx\"y", nil, []string{"a|b", "bare quote"}},
+		{"bare quote in a long field", "a\n" + strings.Repeat("x", 100) + "\"y", nil, []string{"a", "bare quote"}},
+		{"text after a closing quote", "a\n\"b\"c", nil, []string{"a", "quote"}},
+		{"lazy quotes", "a\nx\"y\n", []Option{WithLazyQuotes()}, []string{"a", "x\"y"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			reads := 0
+			src := readerFunc(func(p []byte) (int, error) {
+				if reads++; reads > 1 {
+					return 0, errRead
+				}
+				return copy(p, tt.input), nil
+			})
+			r := NewReader(src, append(tt.opts, WithFieldsPerRecord(-1))...)
+			for i, want := range tt.want {
+				rec, err := r.Read()
+				got := strings.Join(rec.Strings(), "|")
+				if err != nil {
+					got = errorCategory(err)
+				}
+				if got != want {
+					t.Errorf("call %d: got %q, want %q", i, got, want)
+				}
+			}
+			if reads != 1 {
+				t.Errorf("the source was read %d times, want 1", reads)
+			}
+			if _, err := r.Read(); err != errRead {
+				t.Errorf("last call: got %v, want %v", err, errRead)
+			}
+		})
+	}
+}
+
+// readerFunc adapts a function to io.Reader.
+type readerFunc func(p []byte) (int, error)
+
+func (f readerFunc) Read(p []byte) (int, error) { return f(p) }
 
 // emptyReadsReader returns n empty reads before each byte of data.
 type emptyReadsReader struct {
@@ -1170,18 +1426,23 @@ func TestReadContinuesAfterBadQuote(t *testing.T) {
 }
 
 func TestReadBadRowsZeroAllocs(t *testing.T) {
-	r := NewReader(strings.NewReader(strings.Repeat("x\"y\na,b\n", 2000)))
-	readPair := func() {
-		if _, err := r.Read(); err != ErrBareQuote {
-			t.Fatalf("got err %v, want %v", err, ErrBareQuote)
+	for name, row := range map[string]string{
+		"narrow":           "a,x\"y,b\n",
+		"wide":             strings.Repeat("field,", 30) + "x\"y\n",
+		"wide, text after": strings.Repeat("field,", 30) + "\"x\"y\n",
+	} {
+		r := NewReader(strings.NewReader(strings.Repeat(row, 5000)))
+		read := func() {
+			if _, err := r.Read(); errorCategory(err) != "bare quote" && errorCategory(err) != "quote" {
+				t.Fatalf("%s: err = %v, want a bad quote", name, err)
+			}
 		}
-		if _, err := r.Read(); err != nil {
-			t.Fatal(err)
+		for i := 0; i < 100; i++ { // warm up the buffers
+			read()
 		}
-	}
-	readPair()
-	if got := testing.AllocsPerRun(1000, readPair); got != 0 {
-		t.Fatalf("got %v allocations per pair of rows, want 0", got)
+		if allocs := testing.AllocsPerRun(2000, read); allocs != 0 {
+			t.Errorf("%s: got %v allocs per row, want 0", name, allocs)
+		}
 	}
 }
 
