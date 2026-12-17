@@ -61,7 +61,7 @@ const maxEmptyReads = 100
 func NewReader(r io.Reader, opts ...Option) *Reader {
 	o := defaultOptions()
 	for _, opt := range opts {
-		opt(o)
+		opt(&o)
 	}
 	rd := &Reader{
 		r:               r,
