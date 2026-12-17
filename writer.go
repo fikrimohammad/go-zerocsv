@@ -84,9 +84,22 @@ type Writer struct {
 // is a *bufio.Writer with a buffer of at least the configured size, every
 // record is added to that buffer directly.
 func NewWriter(w io.Writer, opts ...Option) *Writer {
-	wr := &Writer{options: defaultOptions(), out: w, classes: defaultClasses}
-	for _, opt := range opts {
-		opt(&wr.options)
+	wr := new(Writer)
+	wr.init(w, opts)
+	return wr
+}
+
+// init sets up wr. NewWriter stays small enough to be inlined, so a Writer
+// created without options can be allocated on the caller's stack.
+func (wr *Writer) init(w io.Writer, opts []Option) {
+	*wr = Writer{options: defaultOptions(), out: w, classes: defaultClasses}
+	if len(opts) > 0 {
+		o := new(options) // an Option receives a pointer, which moves its target to the heap
+		*o = wr.options
+		for _, opt := range opts {
+			opt(o)
+		}
+		wr.options = *o
 	}
 	if wr.delimiter != DefaultDelimiter {
 		wr.classes = byteClasses(wr.delimiter)
@@ -107,7 +120,6 @@ func NewWriter(w io.Writer, opts ...Option) *Writer {
 	if !validDelim(wr.delimiter) {
 		wr.err = ErrInvalidDelim
 	}
-	return wr
 }
 
 // Write writes cols as a single CSV record to the underlying writer. It
