@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"math/rand"
 	"reflect"
 	"strings"
@@ -954,30 +955,42 @@ func TestReaderUTF8AndEmojiContent(t *testing.T) {
 // that need many reads.
 func TestReadLargeRecordInSmallChunks(t *testing.T) {
 	tests := []struct {
-		name, input   string
-		fields, total int // number of fields and their total size
+		name  string
+		input func(n int) string
+		// number of fields and their total size for input(n)
+		fields, total func(n int) int
 	}{
-		{"one long field", `"` + strings.Repeat("x", 8<<20) + "\",b\n", 2, 8<<20 + 1},
-		{"short fields", strings.Repeat("ab,", 2<<20) + "\n", 2<<20 + 1, 4 << 20},
+		{
+			"one long field",
+			func(n int) string { return `"` + strings.Repeat("x", 4*n) + "\",b\n" },
+			func(int) int { return 2 },
+			func(n int) int { return 4*n + 1 },
+		},
+		{
+			"short fields",
+			func(n int) string { return strings.Repeat("ab,", n) + "\n" },
+			func(n int) int { return n + 1 },
+			func(n int) int { return 2 * n },
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			r := NewReader(&chunkedReader{data: []byte(tt.input), step: 1400})
-			start := time.Now()
-			rec, err := r.Read()
-			if err != nil {
-				t.Fatalf("Read() err = %v", err)
-			}
-			if elapsed := time.Since(start); elapsed > 3*time.Second {
-				t.Errorf("Read() took %v, want under 3s: parse time is not linear", elapsed)
-			}
-			total := 0
-			for i := 0; i < rec.Len(); i++ {
-				total += len(rec.field(i))
-			}
-			if rec.Len() != tt.fields || total != tt.total {
-				t.Errorf("got %d fields of %d bytes, want %d of %d", rec.Len(), total, tt.fields, tt.total)
-			}
+			checkLinear(t, 1<<18, func(n int) func() {
+				in := []byte(tt.input(n))
+				return func() {
+					rec, err := NewReader(&chunkedReader{data: in, step: 1400}).Read()
+					if err != nil {
+						t.Fatalf("Read() err = %v", err)
+					}
+					total := 0
+					for i := 0; i < rec.Len(); i++ {
+						total += len(rec.field(i))
+					}
+					if rec.Len() != tt.fields(n) || total != tt.total(n) {
+						t.Fatalf("got %d fields of %d bytes, want %d of %d", rec.Len(), total, tt.fields(n), tt.total(n))
+					}
+				}
+			})
 		})
 	}
 }
@@ -985,23 +998,46 @@ func TestReadLargeRecordInSmallChunks(t *testing.T) {
 // TestReadLargeBufferedRecord checks that parse time is linear for a large
 // record that is completely buffered.
 func TestReadLargeBufferedRecord(t *testing.T) {
-	const fields = 80000
 	long := strings.Repeat("x", 100)
-	in := "first\n" + strings.Repeat(long+`,"q",`, fields) + "last\n"
-	r := NewReader(strings.NewReader(in), WithBufferSize(len(in)+1), WithFieldsPerRecord(-1))
-	if _, err := r.Read(); err != nil {
-		t.Fatal(err)
+	checkLinear(t, 10000, func(fields int) func() {
+		in := "first\n" + strings.Repeat(long+`,"q",`, fields) + "last\n"
+		return func() {
+			r := NewReader(strings.NewReader(in), WithBufferSize(len(in)+1), WithFieldsPerRecord(-1))
+			if _, err := r.Read(); err != nil {
+				t.Fatal(err)
+			}
+			rec, err := r.Read()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if rec.Len() != 2*fields+1 || rec.String(2*fields-2) != long || rec.String(2*fields-1) != "q" || rec.String(2*fields) != "last" {
+				t.Fatalf("got %d fields, want %d", rec.Len(), 2*fields+1)
+			}
+		}
+	})
+}
+
+// checkLinear fails t if the function prepared for size 8n takes 20 or more
+// times as long as the one for size n. Linear code takes about 8 times as
+// long, quadratic code about 64 times. Each function is timed 3 times, and
+// the fastest run counts.
+func checkLinear(t *testing.T, n int, prepare func(n int) func()) {
+	t.Helper()
+	fastest := func(size int) time.Duration {
+		run := prepare(size)
+		best := time.Duration(math.MaxInt64)
+		for i := 0; i < 3; i++ {
+			start := time.Now()
+			run()
+			if d := time.Since(start); d < best {
+				best = d
+			}
+		}
+		return best
 	}
-	start := time.Now()
-	rec, err := r.Read()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if elapsed := time.Since(start); elapsed > 2*time.Second {
-		t.Errorf("Read() took %v, want under 2s: parse time is not linear", elapsed)
-	}
-	if rec.Len() != 2*fields+1 || rec.String(2*fields-2) != long || rec.String(2*fields-1) != "q" || rec.String(2*fields) != "last" {
-		t.Errorf("got %d fields, want %d", rec.Len(), 2*fields+1)
+	small, large := fastest(n), fastest(8*n)
+	if ratio := float64(large) / float64(small); ratio >= 20 {
+		t.Errorf("size %d took %v, size %d took %v (%.1fx): parse time is not linear", n, small, 8*n, large, ratio)
 	}
 }
 

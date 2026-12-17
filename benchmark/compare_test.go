@@ -65,6 +65,7 @@ var inputs = []input{
 	{name: "1KB_fields", rows: repeatField(strings.Repeat("k", 1<<10), 10)},
 	{name: "10KB_fields", rows: repeatField(strings.Repeat("k", 10<<10), 4)},
 	{name: "64KB_fields", rows: repeatField(strings.Repeat("k", 64<<10), 4)},
+	{name: "1MB_fields", rows: repeatField(strings.Repeat("k", 1<<20), 2)},
 	{name: "quoted_1B", rows: repeatField(`","`, 10)},
 	{name: "quoted_3B", rows: repeatField(`"a,c"`, 10)},
 	{name: "quoted_20B", rows: repeatField(`"hello, quoted field"`, 10)},
@@ -354,6 +355,7 @@ func TestCompare(t *testing.T) {
 				r.stdlib = append(r.stdlib, megabytesPerSecond(std))
 				r.zerocsv = append(r.zerocsv, megabytesPerSecond(zero))
 				r.stdlibAllocs, r.zerocsvAllocs = std.AllocsPerOp(), zero.AllocsPerOp()
+				r.stdlibBytes, r.zerocsvBytes = std.AllocedBytesPerOp(), zero.AllocedBytesPerOp()
 			}
 			results = append(results, r)
 		})
@@ -361,12 +363,13 @@ func TestCompare(t *testing.T) {
 	printResults(os.Stdout, results)
 }
 
-// result holds the throughput of each round in MB/s, and the allocations for
-// the whole input.
+// result holds the throughput of each round in MB/s, and the number and total
+// size of the allocations for the whole input.
 type result struct {
 	name                        string
 	stdlib, zerocsv             []float64
 	stdlibAllocs, zerocsvAllocs int64
+	stdlibBytes, zerocsvBytes   int64
 }
 
 func megabytesPerSecond(r testing.BenchmarkResult) float64 {
@@ -381,7 +384,7 @@ func median(values []float64) float64 {
 
 func printResults(out io.Writer, results []result) {
 	tw := tabwriter.NewWriter(out, 0, 0, 2, ' ', tabwriter.AlignRight)
-	_, _ = fmt.Fprintln(tw, "case\tstdlib MB/s\tzerocsv MB/s\tratio\tstdlib allocs\tzerocsv allocs\t")
+	_, _ = fmt.Fprintln(tw, "case\tstdlib MB/s\tzerocsv MB/s\tratio\tstdlib allocs\tzerocsv allocs\tstdlib KB\tzerocsv KB\t")
 	slower := 0
 	for _, r := range results {
 		std, zero := median(r.stdlib), median(r.zerocsv)
@@ -390,8 +393,9 @@ func printResults(out io.Writer, results []result) {
 			slower++
 			note = "  slower"
 		}
-		_, _ = fmt.Fprintf(tw, "%s\t%.0f\t%.0f\t%.2fx\t%d\t%d\t%s\n",
-			r.name, std, zero, zero/std, r.stdlibAllocs, r.zerocsvAllocs, note)
+		_, _ = fmt.Fprintf(tw, "%s\t%.0f\t%.0f\t%.2fx\t%d\t%d\t%.1f\t%.1f\t%s\n",
+			r.name, std, zero, zero/std, r.stdlibAllocs, r.zerocsvAllocs,
+			float64(r.stdlibBytes)/1024, float64(r.zerocsvBytes)/1024, note)
 	}
 	_ = tw.Flush()
 	_, _ = fmt.Fprintf(out, "slower than encoding/csv: %d of %d cases\n", slower, len(results))
@@ -400,15 +404,15 @@ func printResults(out io.Writer, results []result) {
 func TestPrintResults(t *testing.T) {
 	var out strings.Builder
 	printResults(&out, []result{
-		{name: "odd", stdlib: []float64{300, 100, 200}, zerocsv: []float64{900, 500, 100}, stdlibAllocs: 7},
+		{name: "odd", stdlib: []float64{300, 100, 200}, zerocsv: []float64{900, 500, 100}, stdlibAllocs: 7, zerocsvBytes: 1536},
 		{name: "even", stdlib: []float64{400, 100, 200, 300}, zerocsv: []float64{100, 200, 100, 100}, zerocsvAllocs: 3},
 		{name: "equal", stdlib: []float64{50}, zerocsv: []float64{50}},
 	})
 	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
 	want := []string{
-		"odd 200 500 2.50x 7 0",
-		"even 250 100 0.40x 0 3 slower",
-		"equal 50 50 1.00x 0 0",
+		"odd 200 500 2.50x 7 0 0.0 1.5",
+		"even 250 100 0.40x 0 3 0.0 0.0 slower",
+		"equal 50 50 1.00x 0 0 0.0 0.0",
 		"slower than encoding/csv: 1 of 3 cases",
 	}
 	if len(lines) != len(want)+1 {
