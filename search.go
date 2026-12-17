@@ -1,8 +1,26 @@
 package zerocsv
 
-// The functions in this file handle eight bytes at a time, loaded into a
-// uint64 with the first byte in the lowest bits.
+import (
+	"bytes"
+	"encoding/binary"
+	"math/bits"
+)
 
+// The functions in this file handle eight bytes at a time, loaded into a
+// uint64 ("word") with the first byte in the lowest bits.
+//
+// A byte is found in two steps. XOR with a word that repeats it turns every
+// match into zero, and zeroBytes marks the zero bytes. For "ab,cd-,f" and ',':
+//
+//	text         a  b  ,  c  d  -  ,  f
+//	bytes       61 62 2c 63 64 2d 2c 66
+//	XOR 2c...   4d 4e 00 4f 48 01 00 4a
+//	zeroBytes   00 00 80 00 00 00 80 00
+
+// wordSize is the number of bytes in a word.
+const wordSize = 8
+
+// lowBits has every bit set except the highest bit of each byte.
 const lowBits = 0x7f7f7f7f7f7f7f7f
 
 // repeatByte returns a word in which every byte is c.
@@ -11,10 +29,19 @@ func repeatByte(c byte) uint64 {
 }
 
 // zeroBytes returns a word with the highest bit set in each byte that is zero
-// in x, and every other bit clear. To find a byte c in a word w, pass
-// w^repeatByte(c).
+// in x, and every other bit clear.
+//
+// Adding 0x7f to the low seven bits of a byte sets its highest bit unless they
+// are all zero, and never carries into the next byte. Together with the byte's
+// own highest bit, the result is clear only for a zero byte.
 func zeroBytes(x uint64) uint64 {
 	return ^((x&lowBits + lowBits) | x | lowBits)
+}
+
+// firstMatch returns the index of the first byte marked in a non-zero result
+// of zeroBytes.
+func firstMatch(mask uint64) int {
+	return bits.TrailingZeros64(mask) / 8
 }
 
 // loadString returns the eight bytes of s that start at i.
@@ -22,4 +49,102 @@ func loadString(s string, i int) uint64 {
 	_ = s[i+7]
 	return uint64(s[i]) | uint64(s[i+1])<<8 | uint64(s[i+2])<<16 | uint64(s[i+3])<<24 |
 		uint64(s[i+4])<<32 | uint64(s[i+5])<<40 | uint64(s[i+6])<<48 | uint64(s[i+7])<<56
+}
+
+// loadBytes returns the eight bytes of b that start at i. Bytes after the end
+// of b are zero.
+func loadBytes(b []byte, i int) uint64 {
+	if i+wordSize <= len(b) {
+		return binary.LittleEndian.Uint64(b[i:])
+	}
+	var tail [wordSize]byte
+	copy(tail[:], b[i:])
+	return binary.LittleEndian.Uint64(tail[:])
+}
+
+// indexFrom returns the index of the first c in b at or after i, or len(b).
+func indexFrom(b []byte, i int, c byte) int {
+	if n := bytes.IndexByte(b[i:], c); n >= 0 {
+		return i + n
+	}
+	return len(b)
+}
+
+// indexQuote is indexFrom for '"', faster if the quote is less than 32 bytes
+// away.
+func indexQuote(b []byte, i int) int {
+	quotes := repeatByte('"')
+	for n := 0; n < 4 && i+wordSize <= len(b); n++ {
+		if m := zeroBytes(binary.LittleEndian.Uint64(b[i:]) ^ quotes); m != 0 {
+			return i + firstMatch(m)
+		}
+		i += wordSize
+	}
+	return indexFrom(b, i, '"')
+}
+
+// indexSpecial returns the index of the first delimiter, '"' or '\n' in b at
+// or after i, or len(b).
+func indexSpecial(b []byte, i int, delimiter byte) int {
+	delimiters, quotes, newlines := repeatByte(delimiter), repeatByte('"'), repeatByte('\n')
+	for ; i < len(b); i += wordSize {
+		w := loadBytes(b, i)
+		if m := zeroBytes(w^delimiters) | zeroBytes(w^quotes) | zeroBytes(w^newlines); m != 0 {
+			return i + firstMatch(m)
+		}
+	}
+	return len(b)
+}
+
+// unescape decodes the text between the quotes of a quoted field in place:
+// `""` becomes `"` and "\r\n" becomes "\n". The first i bytes contain neither.
+func unescape(b []byte, i int) []byte {
+	quotes, returns := repeatByte('"'), repeatByte('\r')
+	src, dst := i, i
+	for src+wordSize <= len(b) {
+		w := binary.LittleEndian.Uint64(b[src:])
+		if zeroBytes(w^returns) != 0 {
+			src, dst = unescapeBytes(b, src, dst, src+wordSize)
+			continue
+		}
+		kept := wordSize // number of bytes in w that belong to the value
+		src += wordSize
+		for m := zeroBytes(w ^ quotes); m != 0; m &= m - 1 {
+			n := firstMatch(m)
+			if n == kept-1 {
+				if src < len(b) && b[src] == '"' {
+					src++ // the second quote is in the next word
+				}
+				break
+			}
+			if rest := m & (m - 1); rest != 0 && firstMatch(rest) == n+1 {
+				// Remove byte n from w. Byte n is then the second quote.
+				before := uint64(1)<<(8*uint(n)) - 1
+				w = w&before | w>>8&^before
+				m = rest >> 8
+				kept--
+			}
+		}
+		// Every byte up to src has been loaded, and dst+wordSize <= src.
+		binary.LittleEndian.PutUint64(b[dst:], w)
+		dst += kept
+	}
+	_, dst = unescapeBytes(b, src, dst, len(b))
+	return b[:dst]
+}
+
+// unescapeBytes is unescape for the bytes from src to end, which it moves to
+// dst. It returns the next positions. The new src can be end+1.
+func unescapeBytes(b []byte, src, dst, end int) (int, int) {
+	for src < end {
+		c := b[src]
+		if src+1 < len(b) && (c == '"' && b[src+1] == '"' || c == '\r' && b[src+1] == '\n') {
+			src++
+			c = b[src]
+		}
+		b[dst] = c
+		src++
+		dst++
+	}
+	return src, dst
 }

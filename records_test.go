@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -376,4 +377,164 @@ func FuzzRecordsConformance(f *testing.F) {
 			t.Fatalf("input %q: got %q, %v, want %q, %v", data, rows, err, want, wantErr)
 		}
 	})
+}
+
+// appendingScanner keeps the field and appends to it.
+type appendingScanner struct{ field []byte }
+
+func (a *appendingScanner) ScanCSV(field []byte) error {
+	a.field = append(field, "XXXX"...)
+	return nil
+}
+
+func TestReadAllRecordsStayValid(t *testing.T) {
+	var in strings.Builder
+	var want [][]string
+	for i := 0; i < 3000; i++ {
+		row := []string{strconv.Itoa(i), "", strings.Repeat("x", i%50), `a "quoted" one`}
+		if i%500 == 0 {
+			row[2] = strings.Repeat("long", 20000) // larger than a block
+		}
+		want = append(want, row)
+		fmt.Fprintf(&in, "%s,,%s,\"a \"\"quoted\"\" one\"\n", row[0], row[2])
+		if i == 1499 {
+			in.WriteString("bad\"row\n")
+		}
+	}
+
+	r := NewReader(strings.NewReader(in.String()))
+	first, err := r.ReadAll()
+	if err != ErrBareQuote {
+		t.Fatalf("first ReadAll() = %v, want %v", err, ErrBareQuote)
+	}
+	second, err := r.ReadAll()
+	if err != nil {
+		t.Fatal(err)
+	}
+	records := append(first, second...)
+	for i := range records {
+		var dst [4]appendingScanner
+		if err := records[i].Scan(&dst[0], &dst[1], &dst[2], &dst[3]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(records) != len(want) {
+		t.Fatalf("got %d records, want %d", len(records), len(want))
+	}
+	for i, rec := range records {
+		if got := rec.Strings(); !reflect.DeepEqual(got, want[i]) {
+			t.Fatalf("record %d: got %.100q, want %.100q", i, got, want[i])
+		}
+		if rec.IsFirst() != (i == 0) {
+			t.Errorf("record %d: IsFirst() = %v", i, rec.IsFirst())
+		}
+	}
+}
+
+// TestScanErrorOwnsText checks that the text in a parse error does not change
+// when the next record is read.
+func TestScanErrorOwnsText(t *testing.T) {
+	for name, dst := range map[string]any{"int": new(int), "uint": new(uint), "float": new(float64), "bool": new(bool)} {
+		r := NewReader(strings.NewReader("first\nother\n"))
+		rec, err := r.Read()
+		if err != nil {
+			t.Fatal(err)
+		}
+		scanErr := rec.Scan(dst)
+		var numErr *strconv.NumError
+		if !errors.As(scanErr, &numErr) {
+			t.Fatalf("%s: Scan() = %v, want a *strconv.NumError", name, scanErr)
+		}
+		for i := range r.buf {
+			r.buf[i] = '#'
+		}
+		if numErr.Num != "first" {
+			t.Errorf("%s: the error text changed to %q", name, numErr.Num)
+		}
+	}
+}
+
+func TestReadAllAllocs(t *testing.T) {
+	in := strings.Repeat("1,two,3.5,true,five,6,seven,8\n", 2500)
+	allocs := testing.AllocsPerRun(10, func() {
+		records, err := NewReader(strings.NewReader(in)).ReadAll()
+		if err != nil || len(records) != 2500 {
+			t.Fatalf("got %d records, %v", len(records), err)
+		}
+	})
+	if allocs >= 100 {
+		t.Errorf("got %v allocations for 2,500 records, want fewer than 100", allocs)
+	}
+}
+
+// TestRecordClone checks the copy that recordStore uses for a record of 4 GB or
+// more.
+func TestRecordClone(t *testing.T) {
+	r := NewReader(strings.NewReader("a,\"b\"\"c\",\nxxxxxxxxxx\n"), WithFieldsPerRecord(-1))
+	rec, err := r.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	clone := rec.clone()
+	if _, err := r.Read(); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := clone.Strings(), []string{"a", `b"c`, ""}; !reflect.DeepEqual(got, want) || !clone.IsFirst() {
+		t.Errorf("got %q, first %v, want %q", got, clone.IsFirst(), want)
+	}
+}
+
+// TestAllocsIndependentOfRecordCount checks that the number of allocations is
+// the same for 1,000 and 100,000 records, including those of NewReader and
+// NewWriter.
+func TestAllocsIndependentOfRecordCount(t *testing.T) {
+	const row = "10293,Jane Doe,\"Jl. Sudirman 12, \"\"Jakarta\"\"\",199.5,true,\n"
+	read := func(records int) float64 {
+		in := strings.Repeat(row, records)
+		return testing.AllocsPerRun(5, func() {
+			var id int
+			var name, address []byte
+			var price float64
+			var active bool
+			var note []byte
+			r := NewReader(strings.NewReader(in))
+			for n := 0; ; n++ {
+				rec, err := r.Read()
+				if err == io.EOF {
+					if n != records {
+						t.Fatalf("read %d records, want %d", n, records)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := rec.Scan(&id, &name, &address, &price, &active, &note); err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
+	}
+	write := func(records int) float64 {
+		return testing.AllocsPerRun(5, func() {
+			w := NewWriter(io.Discard)
+			cols := make([]Column, 6)
+			for n := 0; n < records; n++ {
+				cols[0], cols[1], cols[2] = ColumnInt(n), ColumnString("Jane Doe"), ColumnString(`Jl. Sudirman 12, "Jakarta"`)
+				cols[3], cols[4], cols[5] = ColumnFloat64(199.5), ColumnBool(true), ColumnString("")
+				if err := w.Write(cols...); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := w.Flush(); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+	for name, count := range map[string]func(int) float64{"reading": read, "writing": write} {
+		few, many := count(1000), count(100000)
+		if few != many {
+			t.Errorf("%s: %v allocations for 1,000 records, %v for 100,000", name, few, many)
+		}
+	}
 }

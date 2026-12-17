@@ -70,6 +70,8 @@ jobs:
           - FuzzReaderConformance
           - FuzzReaderConformanceLazy
           - FuzzReaderConformanceFieldCount
+          - FuzzReaderBuffering
+          - FuzzRecordsConformance
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5

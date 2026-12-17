@@ -2,6 +2,7 @@ package zerocsv
 
 import (
 	"fmt"
+	"math"
 	"reflect"
 	"strconv"
 )
@@ -15,16 +16,34 @@ type FieldScanner interface {
 // Record is a single CSV record.
 //
 // The fields of a Record returned by Read are only valid until the next call
-// to Read or ReadAll. Records returned by ReadAll stay valid.
+// to Read or ReadAll. Records returned by ReadAll stay valid. They share blocks
+// of memory of up to 48 KB, or more for a larger record. A block is freed when
+// none of its records is in use. Strings returns a copy that does not keep a
+// block in use.
 type Record struct {
 	err     error
 	isFirst bool
-	fields  [][]byte
+	fields  [][]byte // fields of a record from Read; nil if ends is used
+	text    []byte   // text of all fields of a record from ReadAll
+	ends    []uint32 // end of each field in text
 }
 
 // Len returns the number of fields in the record.
 func (rec Record) Len() int {
-	return len(rec.fields)
+	return len(rec.fields) + len(rec.ends)
+}
+
+// field returns field i, which must exist.
+func (rec *Record) field(i int) []byte {
+	if rec.ends == nil {
+		return rec.fields[i]
+	}
+	start := uint32(0)
+	if i > 0 {
+		start = rec.ends[i-1]
+	}
+	end := rec.ends[i]
+	return rec.text[start:end:end]
 }
 
 // IsFirst reports whether the record is the first row of the input. Blank
@@ -42,19 +61,19 @@ func (rec Record) Error() error {
 // String returns field i as a newly allocated string, or "" if i is out of
 // range.
 func (rec Record) String(i int) string {
-	if i < 0 || i >= len(rec.fields) {
+	if i < 0 || i >= rec.Len() {
 		return ""
 	}
-	return string(rec.fields[i])
+	return string(rec.field(i))
 }
 
 // Bytes copies field i into dst and returns the result, allocating only if the
 // capacity of dst is too small. If i is out of range it returns dst[:0].
 func (rec Record) Bytes(i int, dst []byte) []byte {
-	if i < 0 || i >= len(rec.fields) {
+	if i < 0 || i >= rec.Len() {
 		return dst[:0]
 	}
-	f := rec.fields[i]
+	f := rec.field(i)
 	if cap(dst) < len(f) {
 		dst = make([]byte, len(f))
 	} else {
@@ -66,27 +85,82 @@ func (rec Record) Bytes(i int, dst []byte) []byte {
 
 // Strings returns all fields as newly allocated strings.
 func (rec Record) Strings() []string {
-	if len(rec.fields) == 0 {
+	if rec.Len() == 0 {
 		return nil
 	}
-	out := make([]string, len(rec.fields))
-	for i, f := range rec.fields {
-		out[i] = string(f)
+	out := make([]string, rec.Len())
+	for i := range out {
+		out[i] = string(rec.field(i))
 	}
 	return out
 }
 
-// clone returns a copy of the record that owns its field data.
+// Sizes of the memory blocks for records from ReadAll. The first block of each
+// kind is small, and each later one is twice as large up to the maximum.
+const (
+	minTextBlock = 1 << 10 // bytes
+	maxTextBlock = 32 << 10
+	minEndsBlock = 64 // fields
+	maxEndsBlock = 4 << 10
+)
+
+// recordStore copies records into shared blocks of memory.
+type recordStore struct {
+	text []byte   // current block; its length is the used part
+	ends []uint32 // current block; its length is the used part
+}
+
+// add returns a copy of rec that stays valid. rec must come from Read.
+func (s *recordStore) add(rec Record) Record {
+	size := 0
+	for _, f := range rec.fields {
+		size += len(f)
+	}
+	if uint64(size) > math.MaxUint32 {
+		return rec.clone()
+	}
+	if size > cap(s.text)-len(s.text) {
+		s.text = make([]byte, 0, blockSize(cap(s.text), size, minTextBlock, maxTextBlock))
+	}
+	if n := len(rec.fields); n > cap(s.ends)-len(s.ends) {
+		s.ends = make([]uint32, 0, blockSize(cap(s.ends), n, minEndsBlock, maxEndsBlock))
+	}
+	text, ends := s.text, s.ends
+	for _, f := range rec.fields {
+		text = append(text, f...)
+		ends = append(ends, uint32(len(text)-len(s.text)))
+	}
+	rec.fields = nil
+	rec.text = text[len(s.text):len(text):len(text)]
+	rec.ends = ends[len(s.ends):len(ends):len(ends)]
+	s.text, s.ends = text, ends
+	return rec
+}
+
+// blockSize returns the size of the block after one of size last that has room
+// for need.
+func blockSize(last, need, min, max int) int {
+	size := 2 * last
+	if size < min {
+		size = min
+	}
+	if size > max {
+		size = max
+	}
+	if size < need {
+		size = need
+	}
+	return size
+}
+
+// clone returns a copy of rec with separate memory for each field.
 func (rec Record) clone() Record {
-	owned := make([][]byte, len(rec.fields))
+	fields := make([][]byte, len(rec.fields))
 	for i, f := range rec.fields {
-		owned[i] = append([]byte(nil), f...)
+		fields[i] = append([]byte(nil), f...)
 	}
-	return Record{
-		err:     rec.err,
-		isFirst: rec.isFirst,
-		fields:  owned,
-	}
+	rec.fields = fields
+	return rec
 }
 
 // Scan converts the fields of the record, in order, into the values that dst
@@ -100,22 +174,24 @@ func (rec Record) clone() Record {
 //   - FieldScanner
 //
 // Scan allocates for a *string, for a *[]byte with too little capacity, and
-// for a number or bool field longer than 32 bytes.
+// for an error.
 func (rec Record) Scan(dst ...any) error {
-	if len(rec.fields) == 0 && rec.err == nil {
+	if rec.Len() == 0 && rec.err == nil {
 		return ErrEmptyRecord
 	}
-	if len(dst) != len(rec.fields) {
-		return fmt.Errorf("zerocsv: scan: got %d destinations, want %d fields", len(dst), len(rec.fields))
+	if len(dst) != rec.Len() {
+		return fmt.Errorf("zerocsv: scan: got %d destinations, want %d fields", len(dst), rec.Len())
 	}
 	for i, d := range dst {
-		if err := scanField(d, rec.fields[i]); err != nil {
+		if err := scanField(d, rec.field(i)); err != nil {
 			return fmt.Errorf("zerocsv: scan field %d: %w", i, err)
 		}
 	}
 	return nil
 }
 
+// scanField converts field into the value that dst points to. A failed number
+// or bool is parsed again from a copy, because the error keeps the text.
 func scanField(dst any, field []byte) error {
 	if dst == nil {
 		return ErrNilDestination
@@ -135,8 +211,9 @@ func scanField(dst any, field []byte) error {
 		if p == nil {
 			return ErrNilDestinationPointer
 		}
-		v, err := strconv.ParseBool(string(field))
+		v, err := strconv.ParseBool(bytesToString(field))
 		if err != nil {
+			_, err = strconv.ParseBool(string(field))
 			return err
 		}
 		*p = v
@@ -182,8 +259,9 @@ func scanInt[T int | int8 | int16 | int32 | int64](p *T, field []byte, bits int)
 	if p == nil {
 		return ErrNilDestinationPointer
 	}
-	v, err := strconv.ParseInt(string(field), 10, bits)
+	v, err := strconv.ParseInt(bytesToString(field), 10, bits)
 	if err != nil {
+		_, err = strconv.ParseInt(string(field), 10, bits)
 		return err
 	}
 	*p = T(v)
@@ -195,8 +273,9 @@ func scanUint[T uint | uint8 | uint16 | uint32 | uint64 | uintptr](p *T, field [
 	if p == nil {
 		return ErrNilDestinationPointer
 	}
-	v, err := strconv.ParseUint(string(field), 10, bits)
+	v, err := strconv.ParseUint(bytesToString(field), 10, bits)
 	if err != nil {
+		_, err = strconv.ParseUint(string(field), 10, bits)
 		return err
 	}
 	*p = T(v)
@@ -208,8 +287,9 @@ func scanFloat[T float32 | float64](p *T, field []byte, bits int) error {
 	if p == nil {
 		return ErrNilDestinationPointer
 	}
-	v, err := strconv.ParseFloat(string(field), bits)
+	v, err := strconv.ParseFloat(bytesToString(field), bits)
 	if err != nil {
+		_, err = strconv.ParseFloat(string(field), bits)
 		return err
 	}
 	*p = T(v)
