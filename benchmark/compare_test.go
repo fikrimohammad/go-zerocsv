@@ -19,8 +19,7 @@ import (
 
 var compareRounds = flag.Int("compare", 0, "number of rounds for TestCompare; 0 skips it")
 
-// compareCase is a named comparison. Its data is built only when it runs, so
-// that the garbage collector does not have to scan the data of other cases.
+// compareCase is a named comparison. build creates its data.
 type compareCase struct {
 	name  string
 	build func() work
@@ -39,8 +38,8 @@ type input struct {
 	name string
 	rows string // one or more rows
 	crlf bool   // write "\r\n" line endings
-	lazy bool   // needs lazy quotes; read only
-	bad  bool   // has rows that a writer cannot produce; read only
+	lazy bool   // read with lazy quotes; not written
+	bad  bool   // has malformed or blank rows; not written
 	once bool   // not repeated
 }
 
@@ -222,7 +221,7 @@ func writeCases(out io.Writer) []compareCase {
 		in := in
 		cases = append(cases, compareCase{"write/" + in.name, func() work { return writeWork(in, out) }})
 	}
-	// The caller's own *bufio.Writer is used directly by both libraries.
+	// Cases that write to a *bufio.Writer.
 	for _, in := range inputs {
 		if in.name == "realistic" || in.name == "one_column_3B" {
 			in := in
@@ -324,8 +323,7 @@ func bench(size int, f func() int) func(b *testing.B) {
 	}
 }
 
-// BenchmarkCompare runs every case as a normal benchmark, for example to
-// profile one of them.
+// BenchmarkCompare runs every case as a standard benchmark.
 func BenchmarkCompare(b *testing.B) {
 	for _, c := range append(readCases(), writeCases(io.Discard)...) {
 		w := c.build()
@@ -339,7 +337,7 @@ func BenchmarkCompare(b *testing.B) {
 //
 //	go test ./benchmark -run 'TestCompare$' -v -compare 10 -benchtime 200ms -timeout 0
 //
-// To measure only some cases, use for example -run 'TestCompare$/write/json'.
+// The -run pattern can select single cases, as in 'TestCompare$/write/json'.
 func TestCompare(t *testing.T) {
 	if *compareRounds <= 0 {
 		t.Skip("use -compare to set the number of rounds")

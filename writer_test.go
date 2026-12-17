@@ -256,8 +256,8 @@ func TestFieldNeedsQuotes(t *testing.T) {
 	}
 }
 
-// TestWriteQuotingPositions checks every length up to 40 with a special byte
-// at every position, for a string that starts with each class of byte.
+// TestWriteQuotingPositions checks fields of every length up to 40 with a
+// special byte at every position.
 func TestWriteQuotingPositions(t *testing.T) {
 	for _, comma := range []byte{',', 'k', ' ', '\\', '\t', 0x7f, 1} {
 		var out bytes.Buffer
@@ -801,7 +801,7 @@ func TestWriterWithBufferSize(t *testing.T) {
 	cases := []struct {
 		name string
 		opts []Option
-		want int // bytes collected before they are passed on
+		want int // size of the first write to the output
 	}{
 		{"default", nil, DefaultBufferSize},
 		{"custom", []Option{WithBufferSize(64 << 10)}, 64 << 10},
@@ -967,8 +967,8 @@ func TestWriteTypedColumnsParity(t *testing.T) {
 	}
 }
 
-// TestWriteManyRecordsParity writes enough records of random size to fill and
-// grow the buffer at many different positions.
+// TestWriteManyRecordsParity compares records of random size, which fill and
+// grow the buffer at different positions, with encoding/csv.
 func TestWriteManyRecordsParity(t *testing.T) {
 	rng := rand.New(rand.NewSource(1))
 	const alphabet = "abcdefghijklmnopqrstuvwxyz0123456789 ,\"\n\r\\.\u00a0\u00e9"
@@ -1003,7 +1003,7 @@ func TestWriteManyRecordsParity(t *testing.T) {
 		if err := w.Flush(); err != nil {
 			t.Fatal(err)
 		}
-		if err := buffered.Flush(); err != nil { // not flushed by w if it is smaller than w's buffer
+		if err := buffered.Flush(); err != nil { // w does not flush a buffer smaller than its own
 			t.Fatal(err)
 		}
 		std.Flush()

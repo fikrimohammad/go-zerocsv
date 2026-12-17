@@ -28,20 +28,19 @@ type FieldValuer interface {
 	AppendCSV(dst []byte) ([]byte, error)
 }
 
-// recordRoom is the space reserved for the record that fills the buffer, so
-// that short records never grow it.
+// recordRoom is the buffer space, in addition to the configured size, for the
+// record that reaches that size.
 const recordRoom = 512
 
 // typedColumnBytes lists every byte that a formatted number or bool can
 // contain, including those of "NaN", "+Inf", "-Inf", "true" and "false".
 const typedColumnBytes = "0123456789+-.NaInftruels"
 
-// maxValuerRoom limits the spare capacity reserved after a FieldValuer returns
-// a slice with more capacity than text. Such a slice can also be a small part
-// of a large one owned by the valuer.
+// maxValuerRoom limits the capacity reserved for a FieldValuer. Longer text
+// reserves its own length.
 const maxValuerRoom = 4096
 
-// Byte classes for Writer.classes. Bytes of class 0 never cause quoting.
+// Byte classes, used in Writer.classes. Bytes of class 0 never cause quoting.
 const (
 	classAnywhere = 1 << iota // can cause quoting at any position
 	classFirst                // can cause quoting only as the first byte
@@ -50,11 +49,12 @@ const (
 // defaultClasses holds the class of each byte value for DefaultDelimiter.
 var defaultClasses = byteClasses(DefaultDelimiter)
 
+// byteClasses returns the class of each byte value for the delimiter comma.
 func byteClasses(comma byte) *[256]byte {
 	classes := new([256]byte)
 	for c := range classes {
 		if c <= ' ' || c >= utf8.RuneSelf {
-			classes[c] = classFirst // may be a space
+			classes[c] = classFirst // can start a space character
 		}
 	}
 	for _, c := range []byte{comma, '"', '\r', '\n', '\\'} {
@@ -70,9 +70,9 @@ func byteClasses(comma byte) *[256]byte {
 // The Writer holds each record in memory until it is complete, so it uses at
 // least as much memory as the largest record. WithMaxBufferSize limits it.
 type Writer struct {
-	options    // fieldsPerRecord is updated by the first record
+	options    // if fieldsPerRecord is 0, the first record sets it
 	out        io.Writer
-	shared     *bufio.Writer // out, if it buffers records instead of buf
+	shared     *bufio.Writer // out, if it receives each record directly; otherwise nil
 	err        error
 	quoteTyped bool       // numbers and bools may contain the delimiter
 	classes    *[256]byte // class of each byte value
@@ -155,7 +155,7 @@ func (w *Writer) Write(cols ...Column) error {
 		}
 		if n := len(b); len(text) < 8 && cap(b)-n >= 8 {
 			if word, ok := w.shortPlain(text); ok {
-				// Store all 8 bytes, then keep only those of text.
+				// This stores 8 bytes, of which b keeps len(text).
 				binary.LittleEndian.PutUint64(b[n:n+8], word)
 				b = b[:n+len(text)]
 				continue
@@ -210,7 +210,7 @@ func (w *Writer) valuerText(v FieldValuer) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	// Reserve the memory that v used, so that the next call does not allocate.
+	// Reserve the capacity of text, up to maxValuerRoom, and at least its length.
 	size := cap(text)
 	if size > maxValuerRoom {
 		size = maxValuerRoom
@@ -360,7 +360,7 @@ func fieldNeedsQuotes(field string, comma byte) bool {
 	last := len(field) - 8
 	for i := 0; ; i += 8 {
 		if i > last {
-			i = last // the last word may overlap the one before it
+			i = last // the last word can overlap the previous one
 		}
 		x := loadString(field, i)
 		if zeroBytes(x^commas)|zeroBytes(x^quotes)|zeroBytes(x^crs)|zeroBytes(x^lfs) != 0 {
