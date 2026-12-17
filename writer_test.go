@@ -520,6 +520,22 @@ func TestWriteZeroAllocsBufioUnderlying(t *testing.T) {
 	}
 }
 
+// TestNewWriterAllocs checks that a Writer created without options and used
+// only in one function allocates only its buffer.
+func TestNewWriterAllocs(t *testing.T) {
+	if got := testing.AllocsPerRun(1000, func() {
+		w := NewWriter(io.Discard)
+		if err := w.Write(ColumnString("id"), ColumnInt(1)); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+		if err := w.Flush(); err != nil {
+			t.Fatalf("Flush: %v", err)
+		}
+	}); got != 1 {
+		t.Fatalf("NewWriter, Write and Flush allocated %v times per run, want 1", got)
+	}
+}
+
 func TestFirstWriteZeroAllocs(t *testing.T) {
 	cols := []Column{ColumnString("text"), ColumnString(`a "quoted", text`), ColumnInt(42), ColumnFloat64(3.14),
 		ColumnBytes([]byte("raw-bytes")), ColumnBool(true)}
