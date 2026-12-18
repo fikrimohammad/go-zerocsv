@@ -8,6 +8,7 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"sync"
 	"unicode"
 	"unicode/utf8"
 )
@@ -28,9 +29,13 @@ type FieldValuer interface {
 	AppendCSV(dst []byte) ([]byte, error)
 }
 
-// recordRoom is the buffer space, in addition to the configured size, for the
-// record that reaches that size.
-const recordRoom = 512
+// Buffer space that Write makes sure of before it formats a number or bool
+// column, including the delimiter before it and quotes. The longest float in
+// the 'f' format has 326 bytes.
+const (
+	typedRoom = 24
+	floatRoom = 352
+)
 
 // typedColumnBytes lists every byte that a formatted number or bool can
 // contain, including those of "NaN", "+Inf", "-Inf", "true" and "false".
@@ -67,22 +72,25 @@ func byteClasses(comma byte) *[256]byte {
 // WriteAll do not allocate if the caller reuses a []Column slice, as in
 // Write(row...).
 //
-// The Writer holds each record in memory until it is complete, so it uses at
-// least as much memory as the largest record. WithMaxBufferSize limits it.
+// A record larger than the buffer is written in parts if no limit is set (see
+// WithMaxBufferSize) and no later column is a FieldValuer, which can fail.
+// Otherwise the buffer grows to hold the whole record and keeps that size.
 type Writer struct {
 	options    // if fieldsPerRecord is 0, the first record sets it
 	out        io.Writer
-	shared     *bufio.Writer // out, if it receives each record directly; otherwise nil
+	shared     *bufio.Writer // out, if it receives each record when it is complete; otherwise nil
 	err        error
 	quoteTyped bool       // numbers and bools may contain the delimiter
 	classes    *[256]byte // class of each byte value
-	buf        []byte     // complete records not yet passed to out
+	delimWord  uint64     // the delimiter in each byte
+	buf        []byte     // complete records not yet passed to out, and the record being built
+	start      int        // index in buf of the record that Write builds
 	valuerBuf  []byte     // reused for the text of each FieldValuer column
 }
 
 // NewWriter returns a Writer that writes CSV records to w, applying opts. If w
-// is a *bufio.Writer with a buffer of at least the configured size, every
-// record is added to that buffer directly.
+// is a *bufio.Writer with a buffer of at least the configured size, Write
+// passes each record to it as soon as the record is complete.
 func NewWriter(w io.Writer, opts ...Option) *Writer {
 	wr := new(Writer)
 	wr.init(w, opts)
@@ -92,15 +100,8 @@ func NewWriter(w io.Writer, opts ...Option) *Writer {
 // init sets up wr. NewWriter stays small enough to be inlined, so a Writer
 // created without options can be allocated on the caller's stack.
 func (wr *Writer) init(w io.Writer, opts []Option) {
-	*wr = Writer{options: defaultOptions(), out: w, classes: defaultClasses}
-	if len(opts) > 0 {
-		o := new(options) // an Option receives a pointer, which moves its target to the heap
-		*o = wr.options
-		for _, opt := range opts {
-			opt(o)
-		}
-		wr.options = *o
-	}
+	*wr = Writer{options: applyOptions(opts), out: w, classes: defaultClasses}
+	wr.delimWord = repeatByte(wr.delimiter)
 	if wr.delimiter != DefaultDelimiter {
 		wr.classes = byteClasses(wr.delimiter)
 		wr.quoteTyped = strings.IndexByte(typedColumnBytes, wr.delimiter) >= 0
@@ -111,12 +112,10 @@ func (wr *Writer) init(w io.Writer, opts []Option) {
 	if wr.bufSize > wr.maxBuf {
 		wr.bufSize = wr.maxBuf
 	}
-	size := wr.bufSize + recordRoom
 	if bw, ok := w.(*bufio.Writer); ok && bw.Size() >= wr.bufSize {
 		wr.shared = bw
-		size = recordRoom
 	}
-	wr.buf = make([]byte, 0, size)
+	wr.buf = newBuffer(wr.bufSize)
 	if !validDelim(wr.delimiter) {
 		wr.err = ErrInvalidDelim
 	}
@@ -137,20 +136,18 @@ func (w *Writer) Write(cols ...Column) error {
 	if len(cols) == 0 {
 		return ErrEmptyRecord
 	}
+	if w.buf == nil {
+		w.buf = newBuffer(w.bufSize) // Flush returned the buffer
+	}
+	// The record is built in b from index w.start.
 	b := w.buf
-	start := len(b)
+	w.start = len(b)
 	for i := range cols {
-		if i > 0 {
-			b = append(b, w.delimiter)
-		}
 		c := &cols[i]
 		var text string
 		switch c.kind {
 		case ColumnKindString, ColumnKindBytes:
 			text = c.s
-			if len(text) == 0 {
-				continue
-			}
 		case ColumnKindValuer:
 			var err error
 			if text, err = w.valuerText(c.valuer); err != nil {
@@ -158,28 +155,77 @@ func (w *Writer) Write(cols ...Column) error {
 				return err
 			}
 		default:
+			room := typedRoom
+			if c.kind == ColumnKindFloat || c.kind == ColumnKindFloat32 {
+				room = floatRoom
+			}
+			if cap(b)-len(b) < room {
+				if b = w.makeRoom(b, room, cols[i+1:]); w.err != nil {
+					return w.err
+				}
+			}
+			if i > 0 {
+				b = append(b, w.delimiter)
+			}
 			b = w.appendTyped(b, c)
 			continue
 		}
-		if len(b)-start+len(text) > w.maxBuf {
-			w.err = ErrRecordTooLarge
-			return w.err
+		// A field takes at most 2*len(text)+2 bytes, and the delimiter one.
+		if cap(b)-len(b) <= 2*len(text)+2 {
+			if b = w.addLarge(b, text, i > 0, cols[i+1:]); w.err != nil {
+				return w.err
+			}
+			continue
+		}
+		if i > 0 {
+			b = append(b, w.delimiter)
+		}
+		if len(text) == 0 {
+			continue
 		}
 		if n := len(b); len(text) < 8 && cap(b)-n >= 8 {
-			if word, ok := w.shortPlain(text); ok {
+			// word holds text in little-endian order, from parts that may
+			// overlap. A byte read twice is stored at the same position.
+			var word uint64
+			plain := false
+			if k := uint(len(text)); k >= 4 {
+				word = uint64(le32(text)) | uint64(le32(text[k-4:]))<<(8*(k-4)&63)
+				// Each byte must be printable ASCII, other than '"', '\\'
+				// and the delimiter. The bytes of word after text are 0.
+				ctrl := ^(word + repeatByte(0x80-' ')) & (1<<(8*k&63) - 1)
+				bad := (word|ctrl)&repeatByte(0x80) | zeroBytes(word^repeatByte('"')) |
+					zeroBytes(word^repeatByte('\\')) | zeroBytes(word^w.delimWord)
+				plain = bad == 0 && text[0] != ' '
+			} else {
+				// The three bytes read are all bytes of text.
+				c0, c1, c2 := text[0], text[k/2], text[k-1]
+				word = uint64(c0) | uint64(c1)<<(8*(k/2)&63) | uint64(c2)<<(8*(k-1)&63)
+				classes := w.classes[c0] | w.classes[c1] | w.classes[c2]
+				plain = classes == 0 || classes == classFirst && w.classes[c0] == 0
+			}
+			if plain {
 				// This stores 8 bytes, of which b keeps len(text).
 				binary.LittleEndian.PutUint64(b[n:n+8], word)
 				b = b[:n+len(text)]
 				continue
 			}
 		}
-		b = w.appendField(b, text)
+		if fieldNeedsQuotes(text, w.delimiter) {
+			b = appendQuoted(b, text)
+		} else {
+			b = append(b, text...)
+		}
+	}
+	if cap(b)-len(b) < 2 && (w.useCRLF || cap(b) == len(b)) {
+		if b = w.makeRoom(b, 2, nil); w.err != nil {
+			return w.err
+		}
 	}
 	if w.useCRLF {
 		b = append(b, '\r')
 	}
 	b = append(b, '\n')
-	if len(b)-start > w.maxBuf {
+	if len(b)-w.start > w.maxBuf {
 		w.err = ErrRecordTooLarge
 		return w.err
 	}
@@ -199,16 +245,186 @@ func (w *Writer) Write(cols ...Column) error {
 	return countErr
 }
 
+// addLarge adds field text, after a delimiter if delim is true, to the record
+// in b, for which b may not have room, and returns the new b. rest holds the
+// columns after it.
+func (w *Writer) addLarge(b []byte, text string, delim bool, rest []Column) []byte {
+	quoted := fieldNeedsQuotes(text, w.delimiter)
+	size := len(text)
+	if quoted {
+		size += 2 + strings.Count(text, `"`)
+	}
+	n := size
+	if delim {
+		n++
+	}
+	if cap(b)-len(b) < n {
+		if len(b)-w.start+n > w.maxBuf {
+			w.err = ErrRecordTooLarge
+			return b
+		}
+		if b = w.makeRoom(b, n, rest); w.err != nil {
+			return b
+		}
+	}
+	if delim {
+		b = append(b, w.delimiter)
+	}
+	switch {
+	case cap(b)-len(b) < size:
+		b = w.streamField(b, text, quoted)
+	case quoted:
+		b = appendQuoted(b, text)
+	default:
+		b = append(b, text...)
+	}
+	return b
+}
+
+// makeRoom makes room for n more bytes after the record in b, which starts at
+// b[w.start], and returns the new b. It updates w.start. rest holds the
+// columns that are not yet in b.
+//
+// If no later part of the record can fail, the part in b is written out, and
+// the result has room for n bytes or is empty. Otherwise the record stays
+// whole: the complete records before it are written out, and the buffer
+// grows if the record still does not fit.
+func (w *Writer) makeRoom(b []byte, n int, rest []Column) []byte {
+	if w.canStream(rest) {
+		w.start = 0
+		return w.emit(b)
+	}
+	if w.start > 0 {
+		if w.err = w.writeBytes(b[:w.start]); w.err != nil {
+			return b
+		}
+		b = b[:copy(b, b[w.start:])]
+		w.start = 0
+	}
+	if cap(b)-len(b) < n {
+		b = w.grow(b, n)
+	}
+	w.buf = b[:0] // the complete records are written out
+	return b
+}
+
+// canStream reports whether a record can be written out before it is
+// complete: no limit is set and no column in rest can fail.
+func (w *Writer) canStream(rest []Column) bool {
+	if w.maxBuf != math.MaxInt {
+		return false
+	}
+	for i := range rest {
+		if rest[i].kind == ColumnKindValuer {
+			return false
+		}
+	}
+	return true
+}
+
+// grow returns b with room for n more bytes, up to a capacity of w.maxBuf.
+func (w *Writer) grow(b []byte, n int) []byte {
+	size := 2 * cap(b)
+	if size < len(b)+n {
+		size = len(b) + n
+	}
+	if size > w.maxBuf {
+		size = w.maxBuf
+	}
+	if size <= cap(b) {
+		return b
+	}
+	nb := make([]byte, len(b), size)
+	copy(nb, b)
+	return nb
+}
+
+// emit writes out b and returns it empty.
+func (w *Writer) emit(b []byte) []byte {
+	w.err = w.writeBytes(b)
+	w.buf = b[:0]
+	return w.buf
+}
+
+// streamField appends text, which is longer than the free space of b, to b
+// and writes it out in parts. quoted reports whether it needs quotes.
+func (w *Writer) streamField(b []byte, text string, quoted bool) []byte {
+	if !quoted {
+		b = w.emit(b)
+		if w.err == nil {
+			w.err = w.writeBytes(stringToBytes(text))
+		}
+		return b
+	}
+	b = append(b, '"')
+	for len(text) > 0 && w.err == nil {
+		free := cap(b) - len(b)
+		if free < 2 {
+			if len(b) > 0 {
+				b = w.emit(b)
+				continue
+			}
+			free = 2 // the buffer is smaller than two bytes and grows
+		}
+		// One byte stays free for the second quote of an escaped pair.
+		part := text
+		if len(part) > free-1 {
+			part = part[:free-1]
+		}
+		if i := strings.IndexByte(part, '"'); i >= 0 {
+			part = part[:i+1]
+			b = append(append(b, part...), '"')
+		} else {
+			b = append(b, part...)
+		}
+		text = text[len(part):]
+	}
+	if w.err == nil && cap(b) == len(b) {
+		b = w.emit(b)
+	}
+	return append(b, '"')
+}
+
+// bufferPool holds unused buffers of DefaultBufferSize bytes.
+var bufferPool = sync.Pool{New: func() any { return new([DefaultBufferSize]byte) }}
+
+// newBuffer returns an empty buffer with a capacity of size bytes.
+func newBuffer(size int) []byte {
+	if size == DefaultBufferSize {
+		return bufferPool.Get().(*[DefaultBufferSize]byte)[:0]
+	}
+	return make([]byte, 0, size)
+}
+
+// freeBuffer returns nil after it makes b, if it has a capacity of
+// DefaultBufferSize, available to newBuffer. It returns any other b emptied.
+func freeBuffer(b []byte) []byte {
+	if cap(b) != DefaultBufferSize {
+		return b[:0]
+	}
+	bufferPool.Put((*[DefaultBufferSize]byte)(b[:DefaultBufferSize]))
+	return nil
+}
+
 // writeOut passes the complete records in w.buf to w.out.
 func (w *Writer) writeOut() error {
 	if len(w.buf) == 0 {
 		return nil
 	}
-	n, err := w.out.Write(w.buf)
-	if err == nil && n < len(w.buf) {
+	err := w.writeBytes(w.buf)
+	w.buf = w.buf[:0]
+	return err
+}
+
+// writeBytes writes p to w.out.
+func (w *Writer) writeBytes(p []byte) error {
+	if len(p) == 0 {
+		return nil
+	}
+	n, err := w.out.Write(p)
+	if err == nil && n < len(p) {
 		err = io.ErrShortWrite
 	}
-	w.buf = w.buf[:0]
 	return err
 }
 
@@ -264,9 +480,12 @@ func (w *Writer) WriteAll(rows [][]Column) error {
 }
 
 // Flush writes any buffered data to the underlying writer and returns the
-// first error encountered while writing, if any.
+// first error encountered while writing, if any. A buffer of
+// DefaultBufferSize bytes goes back to a pool shared by all Writers, and the
+// next Write takes one from it. A buffer of another size is kept.
 func (w *Writer) Flush() error {
 	err := w.writeOut()
+	w.buf = freeBuffer(w.buf)
 	if err == nil && w.shared != nil {
 		err = w.shared.Flush()
 	}
@@ -314,23 +533,14 @@ func (w *Writer) appendTyped(b []byte, c *Column) []byte {
 	return b
 }
 
-// shortPlain returns the bytes of field, which must be shorter than 8 bytes,
-// as a little-endian word. ok is false if field may need quotes.
-func (w *Writer) shortPlain(field string) (word uint64, ok bool) {
-	var classes byte
-	for i := 0; i < len(field); i++ {
-		c := field[i]
-		classes |= w.classes[c]
-		word |= uint64(c) << (8 * uint(i) & 63)
-	}
-	return word, classes == 0 || classes == classFirst && w.classes[field[0]] == 0
+// le32 returns the first 4 bytes of s as a little-endian number.
+func le32(s string) uint32 {
+	_ = s[3]
+	return uint32(s[0]) | uint32(s[1])<<8 | uint32(s[2])<<16 | uint32(s[3])<<24
 }
 
-// appendField appends field to b, in quotes if it needs them.
-func (w *Writer) appendField(b []byte, field string) []byte {
-	if !fieldNeedsQuotes(field, w.delimiter) {
-		return append(b, field...)
-	}
+// appendQuoted appends field to b in quotes, doubling each quote in it.
+func appendQuoted(b []byte, field string) []byte {
 	b = append(b, '"')
 	for {
 		i := strings.IndexByte(field, '"')

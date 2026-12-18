@@ -1,6 +1,9 @@
 package zerocsv
 
-import "unicode/utf8"
+import (
+	"sync"
+	"unicode/utf8"
+)
 
 // DefaultDelimiter is the default field delimiter.
 const DefaultDelimiter = ','
@@ -27,6 +30,25 @@ func defaultOptions() options {
 		delimiter: DefaultDelimiter,
 		bufSize:   DefaultBufferSize,
 	}
+}
+
+// optionsPool holds options values for applyOptions. An Option receives a
+// pointer, which makes its target escape to the heap.
+var optionsPool = sync.Pool{New: func() any { return new(options) }}
+
+// applyOptions returns the default options changed by opts.
+func applyOptions(opts []Option) options {
+	if len(opts) == 0 {
+		return defaultOptions()
+	}
+	o := optionsPool.Get().(*options)
+	*o = defaultOptions()
+	for _, opt := range opts {
+		opt(o)
+	}
+	result := *o
+	optionsPool.Put(o)
+	return result
 }
 
 // WithBufferSize sets the initial buffer size of the Writer or Reader to n

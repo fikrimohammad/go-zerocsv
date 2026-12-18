@@ -1,6 +1,7 @@
 package zerocsv
 
 import (
+	"encoding/binary"
 	"fmt"
 	"math"
 	"reflect"
@@ -21,29 +22,31 @@ type FieldScanner interface {
 // none of its records is in use. Strings returns a copy that does not keep a
 // block in use.
 type Record struct {
-	err     error
+	fields  [][]byte // fields of a record from Read
+	packed  []byte   // fields of a record from ReadAll, as recordStore.add stores them
+	packedN uint32   // number of fields in packed
 	isFirst bool
-	fields  [][]byte // fields of a record from Read; nil if ends is used
-	text    []byte   // text of all fields of a record from ReadAll
-	ends    []uint32 // end of each field in text
+	err     error
 }
 
 // Len returns the number of fields in the record.
 func (rec Record) Len() int {
-	return len(rec.fields) + len(rec.ends)
+	return len(rec.fields) + int(rec.packedN)
 }
 
 // field returns field i, which must exist.
 func (rec *Record) field(i int) []byte {
-	if rec.ends == nil {
+	p := rec.packed
+	if p == nil {
 		return rec.fields[i]
 	}
+	text := p[4*rec.packedN:]
 	start := uint32(0)
 	if i > 0 {
-		start = rec.ends[i-1]
+		start = binary.LittleEndian.Uint32(p[4*(i-1):])
 	}
-	end := rec.ends[i]
-	return rec.text[start:end:end]
+	end := binary.LittleEndian.Uint32(p[4*i:])
+	return text[start:end:end]
 }
 
 // IsFirst reports whether the record is the first row of the input. Blank
@@ -98,43 +101,78 @@ func (rec Record) Strings() []string {
 // Sizes of the memory blocks for records from ReadAll. The first block of each
 // kind is small, and each later one is twice as large up to the maximum.
 const (
-	minTextBlock = 1 << 10 // bytes
-	maxTextBlock = 32 << 10
-	minEndsBlock = 64 // fields
-	maxEndsBlock = 4 << 10
+	minFieldBlock  = 1 << 10 // bytes
+	maxFieldBlock  = 48 << 10
+	minRecordBlock = 64 // records
+	maxRecordBlock = 1 << 10
 )
 
 // recordStore copies records into shared blocks of memory.
 type recordStore struct {
-	text []byte   // current block; its length is the used part
-	ends []uint32 // current block; its length is the used part
+	block []byte // current block; its length is the used part
 }
 
 // add returns a copy of rec that stays valid. rec must come from Read.
+//
+// The copy stores the end of each field in the text, as four bytes
+// little-endian, followed by the text of all fields.
 func (s *recordStore) add(rec Record) Record {
-	size := 0
+	n := len(rec.fields)
+	size := 4 * n
 	for _, f := range rec.fields {
 		size += len(f)
 	}
 	if uint64(size) > math.MaxUint32 {
 		return rec.clone()
 	}
-	if size > cap(s.text)-len(s.text) {
-		s.text = make([]byte, 0, blockSize(cap(s.text), size, minTextBlock, maxTextBlock))
+	if size > cap(s.block)-len(s.block) {
+		s.block = make([]byte, 0, blockSize(cap(s.block), size, minFieldBlock, maxFieldBlock))
 	}
-	if n := len(rec.fields); n > cap(s.ends)-len(s.ends) {
-		s.ends = make([]uint32, 0, blockSize(cap(s.ends), n, minEndsBlock, maxEndsBlock))
-	}
-	text, ends := s.text, s.ends
-	for _, f := range rec.fields {
-		text = append(text, f...)
-		ends = append(ends, uint32(len(text)-len(s.text)))
+	b := s.block
+	start := len(b)
+	b = b[:start+4*n]
+	text := len(b)
+	for i, f := range rec.fields {
+		b = append(b, f...)
+		binary.LittleEndian.PutUint32(b[start+4*i:], uint32(len(b)-text))
 	}
 	rec.fields = nil
-	rec.text = text[len(s.text):len(text):len(text)]
-	rec.ends = ends[len(s.ends):len(ends):len(ends)]
-	s.text, s.ends = text, ends
+	rec.packed = b[start:len(b):len(b)]
+	rec.packedN = uint32(n)
+	s.block = b
 	return rec
+}
+
+// recordList collects records in blocks, so that adding one does not copy
+// the records before it.
+type recordList struct {
+	full [][]Record // blocks before cur
+	cur  []Record
+	n    int // number of records
+}
+
+// add appends rec.
+func (l *recordList) add(rec Record) {
+	if len(l.cur) == cap(l.cur) {
+		if l.cur != nil {
+			l.full = append(l.full, l.cur)
+		}
+		l.cur = make([]Record, 0, blockSize(cap(l.cur), 1, minRecordBlock, maxRecordBlock))
+	}
+	l.cur = append(l.cur, rec)
+	l.n++
+}
+
+// records returns all records in one slice, or nil if there are none.
+func (l *recordList) records() []Record {
+	if l.full == nil {
+		return l.cur
+	}
+	out := make([]Record, 0, l.n)
+	for _, b := range l.full {
+		out = append(out, b...)
+	}
+	return append(out, l.cur...)
 }
 
 // blockSize returns the size of the block after one of size last that has room
@@ -176,11 +214,12 @@ func (rec Record) clone() Record {
 // Scan allocates for a *string, for a *[]byte with too little capacity, and
 // for an error.
 func (rec Record) Scan(dst ...any) error {
-	if rec.Len() == 0 && rec.err == nil {
+	n := len(rec.fields) + int(rec.packedN)
+	if n == 0 && rec.err == nil {
 		return ErrEmptyRecord
 	}
-	if len(dst) != rec.Len() {
-		return fmt.Errorf("zerocsv: scan: got %d destinations, want %d fields", len(dst), rec.Len())
+	if len(dst) != n {
+		return fmt.Errorf("zerocsv: scan: got %d destinations, want %d fields", len(dst), n)
 	}
 	for i, d := range dst {
 		if err := scanField(d, rec.field(i)); err != nil {
