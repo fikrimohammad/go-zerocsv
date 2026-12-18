@@ -52,6 +52,15 @@ func bytesToString(b []byte) string {
 	return *(*string)(unsafe.Pointer(&b))
 }
 
+// stringToBytes returns the bytes of s without copying them. They must not be
+// modified.
+func stringToBytes(s string) []byte {
+	return *(*[]byte)(unsafe.Pointer(&struct {
+		string
+		int
+	}{s, len(s)}))
+}
+
 // ColumnInt returns a Column containing v.
 func ColumnInt(v int) Column { return Column{kind: ColumnKindInt, n: uint64(int64(v))} }
 

@@ -28,6 +28,8 @@ type Reader struct {
 	fields     [][]byte    // reused field views
 	fieldSpans []fieldSpan // field boundaries recorded by scan, consumed by decode
 	escapes    []escape    // fields that scanFast has to decode
+	decoded    []byte      // values of quoted fields decoded by parseFast
+	plain      span        // a range of buf without '\n' or '"', found by parseFast
 }
 
 // fieldSpan is the range [start, end) of a field in buf. closed reports
@@ -36,6 +38,11 @@ type fieldSpan struct {
 	start  int
 	end    int
 	closed bool
+}
+
+// span is the range [from, to) of buf.
+type span struct {
+	from, to int
 }
 
 // escape locates the first escaped quote or '\r' in the value of a field.
@@ -61,14 +68,18 @@ const maxEmptyReads = 100
 // An invalid delimiter marks the Reader as failed; Read, ReadAll and Error
 // report the error.
 func NewReader(r io.Reader, opts ...Option) *Reader {
-	rd := &Reader{options: defaultOptions(), r: r}
-	for _, opt := range opts {
-		opt(&rd.options)
-	}
+	rd := new(Reader)
+	rd.init(r, opts)
+	return rd
+}
+
+// init sets up rd. NewReader stays small enough to be inlined, so a Reader
+// used only in the function that created it can be allocated on its stack.
+func (rd *Reader) init(r io.Reader, opts []Option) {
+	*rd = Reader{options: applyOptions(opts), r: r}
 	if !validDelim(rd.delimiter) {
 		rd.err = ErrInvalidDelim
 	}
-	return rd
 }
 
 // next returns the fields of the next record, or io.EOF when no records
@@ -168,20 +179,20 @@ func (r *Reader) ReadAll() ([]Record, error) {
 	if r.err != nil {
 		return nil, r.err
 	}
-	var records []Record
+	var records recordList
 	var store recordStore
 	for {
 		rec, err := r.Read()
 		if err != nil {
 			if errors.Is(err, io.EOF) {
-				return records, nil
+				return records.records(), nil
 			}
 			if errors.Is(err, ErrFieldCount) {
-				records = append(records, store.add(rec))
+				records.add(store.add(rec))
 			}
-			return records, err
+			return records.records(), err
 		}
-		records = append(records, store.add(rec))
+		records.add(store.add(rec))
 	}
 }
 
@@ -405,6 +416,8 @@ func (r *Reader) suspend(pos, fieldStart int, inQuotes bool) (int, int, bool, er
 func (r *Reader) shiftScan(n int) {
 	r.suspended.pos -= n
 	r.suspended.fieldStart -= n
+	r.plain.from -= n
+	r.plain.to -= n
 	for i := range r.fieldSpans {
 		r.fieldSpans[i].start -= n
 		r.fieldSpans[i].end -= n

@@ -5,12 +5,14 @@ import (
 	"bytes"
 	"encoding/csv"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"math/rand"
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"unsafe"
 )
@@ -476,6 +478,30 @@ func TestWriteSharedBufioOrder(t *testing.T) {
 	}
 }
 
+// TestWriteSharedBufioLengths writes records of many lengths through a shared
+// *bufio.Writer, which holds some of them in its free space and some in the
+// Writer's own buffer.
+func TestWriteSharedBufioLengths(t *testing.T) {
+	lengths := []int{1, 3, 70, 4000, 2, 5000, 10000, 1, 63, 64, 65, 4096, 8}
+	var rows [][]Column
+	for i := 0; i < 40; i++ {
+		for _, n := range lengths {
+			rows = append(rows, []Column{ColumnString(strings.Repeat("x", n)), ColumnInt(i), ColumnString("a\"b")})
+		}
+	}
+	var want, got bytes.Buffer
+	if err := NewWriter(&want).WriteAll(rows); err != nil {
+		t.Fatal(err)
+	}
+	bw := bufio.NewWriterSize(&got, 4096)
+	if err := NewWriter(bw).WriteAll(rows); err != nil {
+		t.Fatal(err)
+	}
+	if got.String() != want.String() {
+		t.Fatalf("output through a shared *bufio.Writer differs: %d bytes, want %d", got.Len(), want.Len())
+	}
+}
+
 func TestWriteZeroAllocs(t *testing.T) {
 	stringCols := []Column{ColumnString("alpha"), ColumnString("beta"), ColumnString("gamma")}
 	mixedCols := []Column{ColumnString("alpha"), ColumnInt(42), ColumnFloat64(3.14), ColumnBool(true)}
@@ -521,7 +547,8 @@ func TestWriteZeroAllocsBufioUnderlying(t *testing.T) {
 }
 
 // TestNewWriterAllocs checks that a Writer created without options and used
-// only in one function allocates only its buffer.
+// only in one function does not allocate: its buffer comes from a pool, and
+// Flush returns it.
 func TestNewWriterAllocs(t *testing.T) {
 	if got := testing.AllocsPerRun(1000, func() {
 		w := NewWriter(io.Discard)
@@ -531,8 +558,8 @@ func TestNewWriterAllocs(t *testing.T) {
 		if err := w.Flush(); err != nil {
 			t.Fatalf("Flush: %v", err)
 		}
-	}); got != 1 {
-		t.Fatalf("NewWriter, Write and Flush allocated %v times per run, want 1", got)
+	}); got != 0 {
+		t.Fatalf("NewWriter, Write and Flush allocated %v times per run, want 0", got)
 	}
 }
 
@@ -1056,20 +1083,33 @@ func TestWriteFailedValuerWritesNothing(t *testing.T) {
 	ok := valuerFunc(func(dst []byte) ([]byte, error) { return append(dst, "ok"...), nil })
 	fail := valuerFunc(func(dst []byte) ([]byte, error) { return append(dst, "partial"...), errValuer })
 
-	for _, opts := range [][]Option{nil, {WithMaxBufferSize(4096)}} {
-		var buf bytes.Buffer
-		w := NewWriter(&buf, opts...)
-		if err := w.Write(ColumnString("ok"), ColumnInt(1)); err != nil {
-			t.Fatal(err)
-		}
-		if err := w.Write(ColumnString("half"), ColumnValuer(ok), ColumnValuer(fail)); err != errValuer {
-			t.Errorf("%d options: Write() = %v, want %v", len(opts), err, errValuer)
-		}
-		if err := w.Flush(); err != errValuer {
-			t.Errorf("%d options: Flush() = %v, want %v", len(opts), err, errValuer)
-		}
-		if got, want := buf.String(), "ok,1\n"; got != want {
-			t.Errorf("%d options: got %q, want %q", len(opts), got, want)
+	// A first field longer than the buffer does not change the result.
+	for _, first := range []string{"half", strings.Repeat("x", 10000)} {
+		for _, shared := range []bool{false, true} {
+			for _, opts := range [][]Option{nil, {WithMaxBufferSize(1 << 20)}} {
+				var buf bytes.Buffer
+				var out io.Writer = &buf
+				bw := bufio.NewWriter(&buf)
+				if shared {
+					out = bw
+				}
+				w := NewWriter(out, opts...)
+				if err := w.Write(ColumnString("ok"), ColumnInt(1)); err != nil {
+					t.Fatal(err)
+				}
+				if err := w.Write(ColumnString(first), ColumnValuer(ok), ColumnValuer(fail)); err != errValuer {
+					t.Errorf("%d bytes, shared %v, %d options: Write() = %v, want %v", len(first), shared, len(opts), err, errValuer)
+				}
+				if err := w.Flush(); err != errValuer {
+					t.Errorf("%d bytes, shared %v, %d options: Flush() = %v, want %v", len(first), shared, len(opts), err, errValuer)
+				}
+				if err := bw.Flush(); err != nil {
+					t.Fatal(err)
+				}
+				if got, want := buf.String(), "ok,1\n"; got != want {
+					t.Errorf("%d bytes, shared %v, %d options: got %.40q, want %q", len(first), shared, len(opts), got, want)
+				}
+			}
 		}
 	}
 }
@@ -1196,5 +1236,156 @@ func TestWriteValuersStopAtSizeLimit(t *testing.T) {
 	}
 	if _ = w.Flush(); buf.Len() != 0 {
 		t.Errorf("wrote %d bytes for a rejected record", buf.Len())
+	}
+}
+
+// recordingWriter counts the writes to a bytes.Buffer.
+type recordingWriter struct {
+	bytes.Buffer
+	writes int
+}
+
+func (r *recordingWriter) Write(p []byte) (int, error) {
+	r.writes++
+	return r.Buffer.Write(p)
+}
+
+// TestWriteRandomParity writes random records with fields of many sizes,
+// through buffers of many sizes, and compares the output with encoding/csv.
+// Long fields are written out in parts unless a FieldValuer column follows
+// them or a limit is set.
+func TestWriteRandomParity(t *testing.T) {
+	tokens := []string{
+		"", "a", "abc", "with,comma", `quo"te`, "line\nbreak", "\r", " lead", `\.`, "日本",
+		strings.Repeat("x", 300), strings.Repeat(`ab"`, 200), strings.Repeat("y", 5000),
+		strings.Repeat("z,", 3000), `"` + strings.Repeat(`""`, 700),
+	}
+	bufSizes := []int{1, 2, 7, 16, 64, 300, 4096}
+	rng := rand.New(rand.NewSource(3))
+	for i := 0; i < 3000; i++ {
+		// WithCRLF writes line breaks in fields unchanged, unlike encoding/csv.
+		crlf := rng.Intn(4) == 0
+		var rows [][]Column
+		var recs [][]string
+		for r := rng.Intn(12); r >= 0; r-- {
+			var row []Column
+			var rec []string
+			for f := rng.Intn(6); f >= 0; f-- {
+				text := tokens[rng.Intn(len(tokens))]
+				if crlf && strings.ContainsAny(text, "\r\n") {
+					text = "crlf"
+				}
+				switch rng.Intn(8) {
+				case 0:
+					row = append(row, ColumnValuer(testFieldValuer{text}))
+				case 1:
+					row = append(row, ColumnInt(len(text)))
+					text = strconv.Itoa(len(text))
+				default:
+					row = append(row, ColumnString(text))
+				}
+				rec = append(rec, text)
+			}
+			rows, recs = append(rows, row), append(recs, rec)
+		}
+		bufSize := bufSizes[rng.Intn(len(bufSizes))]
+		opts := []Option{WithBufferSize(bufSize), WithFieldsPerRecord(-1)}
+		if crlf {
+			opts = append(opts, WithCRLF())
+		}
+		if rng.Intn(4) == 0 {
+			opts = append(opts, WithMaxBufferSize(1<<20))
+		}
+
+		var want bytes.Buffer
+		std := csv.NewWriter(&want)
+		std.UseCRLF = crlf
+		if err := std.WriteAll(recs); err != nil {
+			t.Fatal(err)
+		}
+
+		got := &recordingWriter{}
+		var out io.Writer = got
+		var shared *bufio.Writer
+		switch rng.Intn(3) {
+		case 1: // large enough to hold the records itself
+			shared = bufio.NewWriterSize(got, bufSize+rng.Intn(5000))
+			out = shared
+		case 2: // too small to hold them
+			if bufSize > 16 {
+				out = bufio.NewWriterSize(got, 16)
+			}
+		}
+		w := NewWriter(out, opts...)
+		for _, row := range rows {
+			if err := w.Write(row...); err != nil {
+				t.Fatalf("case %d: Write: %v", i, err)
+			}
+		}
+		if err := w.Flush(); err != nil {
+			t.Fatalf("case %d: Flush: %v", i, err)
+		}
+		if bw, ok := out.(*bufio.Writer); ok && bw != shared {
+			if err := bw.Flush(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if got.String() != want.String() {
+			t.Fatalf("case %d (buffer %d, %d rows): output differs:\n got %.200q\nwant %.200q", i, bufSize, len(rows), got.String(), want.String())
+		}
+	}
+}
+
+// TestWriteAfterFlush writes after each Flush, which returns the buffer to a
+// pool, from several goroutines at once.
+func TestWriteAfterFlush(t *testing.T) {
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(g int) {
+			defer wg.Done()
+			var buf, want bytes.Buffer
+			w := NewWriter(&buf)
+			for i := 0; i < 200; i++ {
+				text := strings.Repeat(strconv.Itoa(g), i%50)
+				if err := w.Write(ColumnString(text), ColumnInt(i)); err != nil {
+					t.Error(err)
+					return
+				}
+				fmt.Fprintf(&want, "%s,%d\n", text, i)
+				if i%3 == 0 {
+					if err := w.Flush(); err != nil {
+						t.Error(err)
+						return
+					}
+				}
+			}
+			if err := w.Flush(); err != nil {
+				t.Error(err)
+			}
+			if buf.String() != want.String() {
+				t.Errorf("goroutine %d: output differs", g)
+			}
+		}(g)
+	}
+	wg.Wait()
+}
+
+// TestFlushKeepsGrownBuffer checks that a buffer grown for a large record is
+// reused after Flush.
+func TestFlushKeepsGrownBuffer(t *testing.T) {
+	w := NewWriter(io.Discard, WithMaxBufferSize(1<<20))
+	row := []Column{ColumnString(strings.Repeat("x", 10000))}
+	write := func() {
+		if err := w.Write(row...); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Flush(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write()
+	if got := testing.AllocsPerRun(100, write); got != 0 {
+		t.Errorf("Write and Flush allocated %v times per run, want 0", got)
 	}
 }

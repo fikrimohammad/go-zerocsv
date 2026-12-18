@@ -357,6 +357,30 @@ func TestReaderZeroAllocs(t *testing.T) {
 	}
 }
 
+// TestReadEscapedFields reads records with several escaped quoted fields,
+// whose values are decoded into a buffer that grows within a record.
+func TestReadEscapedFields(t *testing.T) {
+	field := `"` + strings.Repeat(`ab""`, 50) + `"`
+	row := strings.Repeat(field+",", 4) + field + "\n"
+	in := strings.Repeat(row, 50)
+	std := csv.NewReader(strings.NewReader(in))
+	if err := compareReaders(NewReader(strings.NewReader(in)), std, len(in)); err != nil {
+		t.Fatal(err)
+	}
+
+	r := NewReader(strings.NewReader(in))
+	if _, err := r.Read(); err != nil {
+		t.Fatalf("warmup Read: %v", err)
+	}
+	if got := testing.AllocsPerRun(40, func() {
+		if _, err := r.Read(); err != nil {
+			t.Fatalf("Read: %v", err)
+		}
+	}); got != 0 {
+		t.Fatalf("Read allocated %v times per run, want 0", got)
+	}
+}
+
 func TestReaderErrorNilAfterCleanEOF(t *testing.T) {
 	r := NewReader(strings.NewReader("a,b\n"))
 	for {
@@ -1127,6 +1151,22 @@ func TestSearchHelpers(t *testing.T) {
 			}
 		}
 	}
+	for _, length := range []int{100, 5000, 70000} {
+		for _, pos := range []int{0, 33, 64, 65, 99, 4096, 40000, length - 1, length} {
+			if pos > length {
+				continue
+			}
+			for _, c := range []byte(",\"\n") {
+				b := bytes.Repeat([]byte{'a'}, length)
+				if pos < length {
+					b[pos] = c
+				}
+				if got, want := indexSpecial(b, 0, ','), index(b, 0, ",\"\n"); got != want {
+					t.Fatalf("indexSpecial(%d bytes with %q at %d) = %d, want %d", length, c, pos, got, want)
+				}
+			}
+		}
+	}
 }
 
 // TestUnescape compares unescape and closingQuote with the decoding rules for
@@ -1210,6 +1250,7 @@ func TestReadRandomParity(t *testing.T) {
 		strings.Repeat("plain text ", 9), strings.Repeat("z", 300),
 		`"` + strings.Repeat("long, quoted\r\n", 12) + `"`,
 		`"` + strings.Repeat(`esc ""aped"" `, 14) + strings.Repeat("w", 90) + `",`,
+		`"` + strings.Repeat(`ab""`, 50) + `",`,
 	}
 	rng := rand.New(rand.NewSource(7))
 	for i := 0; i < 60000; i++ {

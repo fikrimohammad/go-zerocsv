@@ -83,15 +83,45 @@ func indexQuote(b []byte, i int) int {
 	return indexFrom(b, i, '"')
 }
 
+// maxWindow is the largest number of bytes that indexSpecial searches for
+// each of its three bytes in turn. A window this size stays in the CPU cache.
+const maxWindow = 16 << 10
+
 // indexSpecial returns the index of the first delimiter, '"' or '\n' in b at
 // or after i, or len(b).
 func indexSpecial(b []byte, i int, delimiter byte) int {
 	delimiters, quotes, newlines := repeatByte(delimiter), repeatByte('"'), repeatByte('\n')
-	for ; i < len(b); i += wordSize {
+	for n := 0; n < 4; n++ {
+		if i >= len(b) {
+			return len(b)
+		}
 		w := loadBytes(b, i)
 		if m := zeroBytes(w^delimiters) | zeroBytes(w^quotes) | zeroBytes(w^newlines); m != 0 {
 			return i + firstMatch(m)
 		}
+		i += wordSize
+	}
+	// The window starts small and doubles, so that the work is proportional
+	// to the distance of the first match.
+	for window := 4 * wordSize; i < len(b); {
+		if window < maxWindow {
+			window *= 2
+		}
+		end := i + window
+		if end > len(b) {
+			end = len(b)
+		}
+		w := b[i:end]
+		found := false
+		for _, c := range [3]byte{'\n', '"', delimiter} {
+			if n := bytes.IndexByte(w, c); n >= 0 {
+				w, found = w[:n], true
+			}
+		}
+		if found {
+			return i + len(w)
+		}
+		i = end
 	}
 	return len(b)
 }

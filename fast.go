@@ -1,6 +1,9 @@
 package zerocsv
 
-import "bytes"
+import (
+	"bytes"
+	"encoding/binary"
+)
 
 // fastResult is the result of scanFast.
 type fastResult int
@@ -38,7 +41,7 @@ func (r *Reader) scanFast() fastResult {
 func (r *Reader) parseFast(fields [][]byte) (_ [][]byte, end int, _ fastResult) {
 	buf := r.buf[:r.end]
 	delimiters, quotes, newlines := repeatByte(r.delimiter), repeatByte('"'), repeatByte('\n')
-	r.escapes = r.escapes[:0]
+	r.escapes, r.decoded = r.escapes[:0], r.decoded[:0]
 	pos, fieldStart := r.start, r.start
 	long := false                    // search for the next delimiter directly
 	nextNewline, nextQuote := -1, -1 // known positions; valid if not below pos
@@ -47,10 +50,22 @@ next:
 	for pos < len(buf) {
 		if long {
 			if nextQuote < pos {
+				from := pos
 				if nextNewline < pos {
-					nextNewline = indexFrom(buf, pos, '\n')
+					if r.plain.from <= pos && pos < r.plain.to {
+						from = r.plain.to
+					}
+					nextNewline = indexFrom(buf, from, '\n')
 				}
-				nextQuote = indexFrom(buf[:nextNewline], pos, '"')
+				nextQuote = indexFrom(buf[:nextNewline], from, '"')
+				if nextNewline == len(buf) {
+					if nextQuote < len(buf) {
+						// scan reports a bad quote before more data is read.
+						return fields, 0, fastGeneral
+					}
+					r.plain = span{pos, len(buf)}
+					return fields, 0, fastIncomplete
+				}
 			}
 			// No quote or newline is in buf[pos:nextQuote].
 			i := bytes.IndexByte(buf[pos:nextQuote], r.delimiter)
@@ -92,18 +107,9 @@ next:
 					}
 					return fields, 0, fastGeneral
 				}
-				end, escaped := closingQuote(buf, p+1)
+				field, end := r.quoted(buf, p+1, len(fields))
 				if end+1 >= len(buf) {
 					return fields, 0, fastIncomplete
-				}
-				field := buf[p+1 : end]
-				// Up to the first escaped quote, only a '\r' needs decoding.
-				first := escaped - (p + 1)
-				if i := bytes.IndexByte(buf[p+1:escaped], '\r'); i >= 0 {
-					first = i
-				}
-				if first < len(field) {
-					r.escapes = append(r.escapes, escape{len(fields), first})
 				}
 				fields = append(fields, field)
 				p = end + 1
@@ -134,11 +140,91 @@ next:
 	return fields, 0, fastIncomplete
 }
 
+// maxDecoded is the length of quoted text up to which an escaped quote is
+// decoded into Reader.decoded during the search for the closing quote.
+const maxDecoded = 256
+
+// quoted returns the value of the quoted field whose text starts at buf[i],
+// and the index of its closing quote, or len(buf). A value with an escaped
+// quote is decoded into r.decoded if it is short enough; otherwise the first
+// '\r' or escaped quote is recorded in r.escapes for field n.
+func (r *Reader) quoted(buf []byte, i, n int) (field []byte, end int) {
+	start := i
+	quotes, returns := repeatByte('"'), repeatByte('\r')
+	for k := 0; k < 4 && i+wordSize <= len(buf); k++ {
+		w := binary.LittleEndian.Uint64(buf[i:])
+		if m := zeroBytes(w^quotes) | zeroBytes(w^returns); m != 0 {
+			p := i + firstMatch(m)
+			if buf[p] == '"' && p+1 < len(buf) {
+				if buf[p+1] != '"' {
+					return buf[start:p], p
+				}
+				if field, end, ok := r.decodeQuoted(buf, start, p); ok {
+					return field, end
+				}
+			}
+			i = p
+			break
+		}
+		i += wordSize
+	}
+	end, first := closingQuote(buf, i)
+	if j := bytes.IndexByte(buf[i:first], '\r'); j >= 0 {
+		first = i + j
+	}
+	if first < end {
+		r.escapes = append(r.escapes, escape{n, first - start})
+	}
+	return buf[start:end], end
+}
+
+// decodeQuoted appends the value of the quoted text that starts at buf[start]
+// to r.decoded and returns it with the index of the closing quote. buf[p] and
+// buf[p+1] are the first escaped quote. ok is false if the text has a '\r',
+// is longer than maxDecoded, or reaches the last eight bytes of buf.
+func (r *Reader) decodeQuoted(buf []byte, start, p int) (field []byte, end int, ok bool) {
+	if p-start > maxDecoded {
+		return nil, 0, false
+	}
+	d := r.decoded
+	if cap(d)-len(d) < maxDecoded+2*wordSize {
+		// Values decoded before keep the old array.
+		d = make([]byte, 0, 2*cap(d)+maxDecoded+2*wordSize)
+	}
+	r.decoded = d
+	n := len(d)
+	d = append(d, buf[start:p+1]...)
+	quotes, returns := repeatByte('"'), repeatByte('\r')
+	for i := p + 2; i+wordSize <= len(buf) && i-start <= maxDecoded; {
+		w := binary.LittleEndian.Uint64(buf[i:])
+		k := len(d)
+		binary.LittleEndian.PutUint64(d[k:k+wordSize], w)
+		m := zeroBytes(w^quotes) | zeroBytes(w^returns)
+		if m == 0 {
+			d = d[:k+wordSize]
+			i += wordSize
+			continue
+		}
+		q := i + firstMatch(m)
+		if buf[q] != '"' || q+1 >= len(buf) {
+			break
+		}
+		d = d[:k+q-i]
+		if buf[q+1] != '"' {
+			r.decoded = d
+			return d[n:], q, true
+		}
+		d = d[:len(d)+1] // the first quote of the pair, already copied
+		i = q + 2
+	}
+	return nil, 0, false
+}
+
 // closingQuote returns the index of the first '"' in b at or after i that is
 // not part of an escaped pair, or len(b). escaped is the index of the first
 // pair, or end if there is none.
 func closingQuote(b []byte, i int) (end, escaped int) {
-	i = indexQuote(b, i)
+	i = indexFrom(b, i, '"')
 	if i+1 >= len(b) || b[i+1] != '"' {
 		return i, i
 	}
