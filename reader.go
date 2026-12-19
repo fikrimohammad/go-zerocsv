@@ -166,14 +166,10 @@ func (r *Reader) setLines(n int) {
 }
 
 // parseError returns the *csv.ParseError that Read returns, set to the given
-// values. It is reused by the next call.
+// values. It is reused by the next call. Errors come after the first fill,
+// which sets r.slices.
 func (r *Reader) parseError(startLine, line, column int, err error) *csv.ParseError {
-	var pe *csv.ParseError
-	if r.slices != nil {
-		pe = &r.slices.parseErr
-	} else {
-		pe = new(csv.ParseError)
-	}
+	pe := &r.slices.parseErr
 	pe.StartLine, pe.Line, pe.Column, pe.Err = startLine, line, column, err
 	return pe
 }
@@ -184,11 +180,12 @@ func (r *Reader) fieldCountError() error {
 	return r.parseError(line, line, 1, ErrFieldCount)
 }
 
-// quoteError returns err, found by scan at buf[pos] in the row that starts at
-// r.start, with its position, and keeps the first one for Error. At the end of
-// the input, the position is that of encoding/csv: after the last byte, where
-// a final '\r' is dropped and then a final "\r\n" counts as one byte.
-func (r *Reader) quoteError(pos int, err error) error {
+// badRow returns err, found by scan at buf[pos] in the row that starts at
+// r.start, with its position, keeps the first one for Error, and makes the
+// next scan skip the rest of the line. At the end of the input, the position
+// is that of encoding/csv: after the last byte, where a final '\r' is dropped
+// and then a final "\r\n" counts as one byte.
+func (r *Reader) badRow(pos int, err error) error {
 	startLine := r.rowLine(r.rowsRead + 1)
 	line, column := startLine, pos-r.start+1
 	if r.eof || r.scanQuoted {
@@ -197,6 +194,9 @@ func (r *Reader) quoteError(pos int, err error) error {
 	if r.quoteErr == nil {
 		r.quoteErr, r.quoteErrLine = err, [3]int{startLine, line, column}
 	}
+	r.fields = r.fields[:0] // no record
+	r.start, r.skipLine, r.scanQuoted = pos, true, false
+	r.rowsRead++
 	return r.parseError(startLine, line, column, err)
 }
 
@@ -226,16 +226,6 @@ func (r *Reader) quotePosition(pos, startLine int) (line, column int) {
 	lines := bytes.Count(text, newline)
 	r.setLines(lines)
 	return startLine + lines, n - bytes.LastIndexByte(text, '\n')
-}
-
-// badRow returns err, found at buf[pos] in the row that starts at r.start, with
-// its position, and makes the next scan skip the rest of the line.
-func (r *Reader) badRow(pos int, err error) error {
-	pe := r.quoteError(pos, err)
-	r.fields = r.fields[:0] // no record
-	r.start, r.skipLine, r.scanQuoted = pos, true, false
-	r.rowsRead++
-	return pe
 }
 
 // next returns the fields of the next record, or io.EOF when no records
@@ -430,21 +420,7 @@ func (r *Reader) FieldPos(i int) (line, column int) {
 			r.startView(v)
 		}
 		if v.ok {
-			if v.oneLine {
-				return v.line, pos - v.rowStart + 1
-			}
-			if !r.escapedBefore(i) {
-				// buf from v.rowStart to pos is unchanged.
-				if v.pos > pos {
-					v.pos, v.line, v.lineStart = v.rowStart, r.rowLine(r.rowsRead), v.rowStart
-				}
-				if n := bytes.Count(r.buf[v.pos:pos], newline); n > 0 {
-					v.line += n
-					v.lineStart = v.pos + bytes.LastIndexByte(r.buf[v.pos:pos], '\n') + 1
-				}
-				v.pos = pos
-				return v.line, pos - v.lineStart + 1
-			}
+			return v.line, pos - v.lineStart + 1
 		}
 	}
 	c := &r.slices.cursor
@@ -469,25 +445,25 @@ func (r *Reader) FieldPos(i int) (line, column int) {
 }
 
 // viewCursor is the state of FieldPos for fields that are views of buf, in row
-// number row. ok reports whether rowStart, the start in buf of the row's line,
-// is known and can be used: the row is on one line, or parseFast read it.
+// number row: the row's line and the start of the line in buf. ok is false
+// if the row is on more than one line or the start is unknown.
 type viewCursor struct {
-	row, rowStart, pos, line, lineStart int
-	oneLine, ok                         bool
+	row, line, lineStart int
+	ok                   bool
 }
 
 // startView sets v for the last row read.
 func (r *Reader) startView(v *viewCursor) {
-	v.row = r.rowsRead
-	v.oneLine = r.linesRow != r.rowsRead || r.rowLines == 0
+	v.row, v.line, v.ok = r.rowsRead, r.rowLine(r.rowsRead), false
+	if r.linesRow == r.rowsRead && r.rowLines != 0 {
+		return
+	}
 	if r.slices.spansRow == r.rowsRead {
-		// decode can change buf in a row that scan read.
-		v.rowStart, v.ok = r.slices.recStart, v.oneLine
+		v.lineStart, v.ok = r.slices.recStart, true
 	} else {
 		// parseFast read the row, so the line starts with field 0.
-		v.rowStart, v.ok = r.viewStart(r.fields[0])
+		v.lineStart, v.ok = r.viewStart(r.fields[0])
 	}
-	v.pos, v.line, v.lineStart = v.rowStart, r.rowLine(r.rowsRead), v.rowStart
 }
 
 // fieldCursor is where FieldPos stopped: the start in buf of field number
@@ -554,18 +530,6 @@ func (r *Reader) lastNewline(j, pos, size int) int {
 	return pos + size - 2 - len(after) - bytes.Count(after, quote)
 }
 
-// inBuffer reports whether b is part of r.buf.
-// escapedBefore reports whether a field before field i of the last row read
-// has an entry in r.escapes, which decode removes in buf.
-func (r *Reader) escapedBefore(i int) bool {
-	for _, e := range r.escapes {
-		if e.field < i {
-			return true
-		}
-	}
-	return false
-}
-
 // viewStart returns the index in buf at which field f of the last row read
 // starts, that of its opening quote if it is quoted. ok is false if f is not
 // a view of buf.
@@ -580,6 +544,7 @@ func (r *Reader) viewStart(f []byte) (pos int, ok bool) {
 	return pos, true
 }
 
+// inBuffer reports whether b is part of r.buf.
 func (r *Reader) inBuffer(b []byte) bool {
 	if cap(b) == 0 || cap(r.buf) == 0 {
 		return cap(b) == 0

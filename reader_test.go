@@ -75,11 +75,13 @@ func compareReaders(r *Reader, std *csv.Reader, size int) error {
 				return fmt.Errorf("call %d: got err %v (start line %d), want %v (start line %d)", i, err, pe.StartLine, wantErr, wantPE.StartLine)
 			}
 		}
-		got := r.InputOffset()
-		wantOffset, ok := stdInputOffset(std)
-		quoteErr := errors.Is(err, ErrBareQuote) || errors.Is(err, ErrQuote)
-		if ok && got != wantOffset && (!quoteErr || got >= wantOffset) {
-			return fmt.Errorf("call %d (%v): input offset %d, want %d", i, err, got, wantOffset)
+		// csv.Reader has InputOffset from Go 1.19.
+		if o, ok := any(std).(interface{ InputOffset() int64 }); ok {
+			got, wantOffset := r.InputOffset(), o.InputOffset()
+			quoteErr := errors.Is(err, ErrBareQuote) || errors.Is(err, ErrQuote)
+			if got != wantOffset && (!quoteErr || got >= wantOffset) {
+				return fmt.Errorf("call %d (%v): input offset %d, want %d", i, err, got, wantOffset)
+			}
 		}
 		if err == io.EOF {
 			return nil

@@ -1399,3 +1399,44 @@ func TestFlushKeepsGrownBuffer(t *testing.T) {
 		t.Errorf("Write and Flush allocated %v times per run, want 0", got)
 	}
 }
+
+// TestWriteCRLFRecordGrows writes records whose line breaks, converted at the
+// end of the record, need more room than the buffer has left.
+func TestWriteCRLFRecordGrows(t *testing.T) {
+	record := []string{"\n\n\n\n", "x\n\n\n", "\n\r\n\n"}
+	var want bytes.Buffer
+	std := csv.NewWriter(&want)
+	std.UseCRLF = true
+	if err := std.Write(record); err != nil {
+		t.Fatal(err)
+	}
+	std.Flush()
+	cols := make([]Column, len(record))
+	for i, f := range record {
+		cols[i] = ColumnString(f)
+	}
+	for size := 1; size <= 48; size++ {
+		for limit := 0; limit <= want.Len(); limit++ {
+			opts := []Option{WithCRLF(), WithBufferSize(size)}
+			if limit > 0 {
+				opts = append(opts, WithMaxBufferSize(limit))
+			}
+			var got bytes.Buffer
+			w := NewWriter(&got, opts...)
+			err := w.Write(cols...)
+			if err == nil {
+				err = w.Flush()
+			}
+			switch {
+			case errors.Is(err, ErrRecordTooLarge):
+				if limit == 0 || limit >= want.Len() {
+					t.Errorf("buffer %d, limit %d: ErrRecordTooLarge for a record of %d bytes", size, limit, want.Len())
+				}
+			case err != nil:
+				t.Errorf("buffer %d, limit %d: %v", size, limit, err)
+			case got.String() != want.String():
+				t.Errorf("buffer %d, limit %d: got %q, want %q", size, limit, got.String(), want.String())
+			}
+		}
+	}
+}
