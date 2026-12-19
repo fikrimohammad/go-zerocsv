@@ -824,6 +824,7 @@ func FuzzReaderConformance(f *testing.F) {
 		for _, bufSize := range []int{1, DefaultBufferSize} {
 			std := csv.NewReader(bytes.NewReader(data))
 			std.FieldsPerRecord = -1
+			putMarkedBuffer() // bytes left in reused memory must not show
 			r := NewReader(bytes.NewReader(data), WithFieldsPerRecord(-1), WithBufferSize(bufSize))
 			if err := compareReaders(r, std, len(data)); err != nil {
 				t.Fatalf("buffer %d, input %q: %v", bufSize, data, err)

@@ -367,6 +367,7 @@ func FuzzRecordsConformance(f *testing.F) {
 		f.Add([]byte(s))
 	}
 	f.Fuzz(func(t *testing.T, data []byte) {
+		putMarkedBuffer() // bytes left in reused memory must not show
 		records, err := NewReader(bytes.NewReader(data), WithFieldsPerRecord(-1)).ReadAll()
 		var rows [][]string
 		for _, rec := range records {
@@ -488,6 +489,7 @@ func TestRecordClone(t *testing.T) {
 // the same for 1,000 and 100,000 records, including those of NewReader and
 // NewWriter.
 func TestAllocsIndependentOfRecordCount(t *testing.T) {
+	skipUnderRace(t)
 	const row = "10293,Jane Doe,\"Jl. Sudirman 12, \"\"Jakarta\"\"\",199.5,true,\n"
 	read := func(records int) float64 {
 		in := strings.Repeat(row, records)

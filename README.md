@@ -183,6 +183,11 @@ only until the next call to `Read` or `ReadAll`.** If you need a value later,
 convert or copy it before reading on: `Scan` and `String` create values of
 their own, and `Bytes` copies into a slice you provide.
 
+This includes the call that returns `io.EOF` or a final error. At that point
+the Reader gives its memory back to a pool, and other Readers and Writers reuse
+it, so the last record also changes. See
+[Memory use when reading](#memory-use-when-reading).
+
 Empty lines are skipped. A line ends with `\n` or `\r\n`. A quoted field can
 contain the delimiter, quotes written as `""`, and line breaks. In a quoted
 field, `\r\n` becomes `\n`, as in `encoding/csv`.
@@ -258,6 +263,22 @@ Output:
 to 48 KB, or more for a larger record. A block is freed when none of its
 records is in use, so keeping a single record keeps its whole block in memory.
 To keep only a few records for a long time, copy them with `Strings`.
+
+### Memory use when reading
+
+The Reader's buffer has 4 KB by default (`WithBufferSize` changes it). When
+`Read` or `ReadAll` reports the end of the input or a final error, a 4 KB
+buffer goes back to a pool shared by all Readers and Writers, together with the
+Reader's other memory. Creating a Reader for every file or request therefore
+usually doesn't allocate.
+
+- **Records larger than the buffer** make the buffer double until a record
+  fits, for example from 4 KB to 128 KB for a 100 KB field. Only the 4 KB
+  buffer goes back to the pool; larger buffers stay with their Reader.
+- **A Reader that you stop reading before its end** keeps its memory, and the
+  garbage collector frees it with the Reader.
+- **The garbage collector empties the pool now and then**, so a busy program
+  still allocates a buffer once in a while.
 
 ## Handling errors
 
@@ -382,8 +403,8 @@ the record is complete, so you can mix records with your own writes to the
 ### Memory use
 
 The Writer's buffer has 4 KB by default (`WithBufferSize` changes it). A 4 KB
-buffer comes from a pool shared by all Writers and goes back to it on `Flush`,
-so creating a Writer for every file or request doesn't allocate.
+buffer comes from a pool shared by all Readers and Writers and goes back to it
+on `Flush`, so creating a Writer for every file or request doesn't allocate.
 
 A record larger than the buffer is handled in one of two ways:
 
@@ -401,8 +422,8 @@ A record larger than the buffer is handled in one of two ways:
 A type can parse itself when read and format itself when written:
 
 - **`FieldScanner`**: `ScanCSV(field []byte) error`. `Scan` calls it with the
-  field's text. `field` points into the Reader's buffer, so copy any part you
-  keep.
+  field's text. `field` points into the Reader's buffer and is valid only
+  during the call, so copy any part you keep.
 - **`FieldValuer`**: `AppendCSV(dst []byte) ([]byte, error)`. Append the field
   text, without quotes, to `dst` and return the result. The Writer adds quotes
   if needed. The memory behind `dst` is reused, so appending usually doesn't
@@ -849,12 +870,12 @@ buffer is full, the complete records in it are written to the `io.Writer`. A
 field that doesn't fit is written in parts or makes the buffer grow, as
 described in [Memory use](#memory-use).
 
-**Where allocations remain.** The Reader creates its buffer once, and both
-buffers grow only for larger records. The Writer takes its default buffer from
-a pool. The few allocations in the [memory table](#memory) are the Reader's
-buffers. After that, reading and writing records allocates only for the things
-listed above: `Scan` into a `*string`, a too-small `*[]byte`, errors, and
-values you convert yourself.
+**Where allocations remain.** The Reader and the Writer take their default
+buffers from a pool, and both buffers grow only for larger records. The
+allocations left in the [memory table](#memory) are the benchmark's own and the
+grown buffers. Apart from those, reading and writing records allocates only
+for the things listed above: `Scan` into a `*string`, a too-small `*[]byte`,
+errors, and values you convert yourself.
 
 ## Contributing
 
