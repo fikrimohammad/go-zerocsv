@@ -542,8 +542,8 @@ both libraries on random input. These are the differences:
 - `Comment`: lines starting with a comment character
 - `TrimLeadingSpace`
 - `FieldPos` and `InputOffset`
-- Delimiters longer than one byte, such as `'§'` or `"||"`. These are planned
-  for v2.
+- Delimiters longer than one byte, such as `'§'`. go-zerocsv supports only
+  single-byte delimiters, such as `,`, `;`, tab and `|`.
 
 `Reader` and `Writer` are not safe for concurrent use, the same as in
 `encoding/csv`. Use one per goroutine.
