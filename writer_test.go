@@ -100,16 +100,18 @@ func TestWriteBasic(t *testing.T) {
 }
 
 func TestWriteEmptyRecord(t *testing.T) {
-	var buf bytes.Buffer
-	w := NewWriter(&buf)
-	if err := w.Write(); err != ErrEmptyRecord {
-		t.Fatalf("Write() error = %v, want %v", err, ErrEmptyRecord)
-	}
-	if err := w.Flush(); err != nil {
-		t.Fatalf("Flush: %v", err)
-	}
-	if got, want := buf.String(), ""; got != want {
-		t.Fatalf("got %q, want %q", got, want)
+	for _, opts := range [][]Option{nil, {WithCRLF()}} {
+		var buf bytes.Buffer
+		w := NewWriter(&buf, opts...)
+		if err := w.Write(); err != ErrEmptyRecord {
+			t.Fatalf("%d options: Write() error = %v, want %v", len(opts), err, ErrEmptyRecord)
+		}
+		if err := w.Flush(); err != nil {
+			t.Fatalf("%d options: Flush: %v", len(opts), err)
+		}
+		if got, want := buf.String(), ""; got != want {
+			t.Fatalf("%d options: got %q, want %q", len(opts), got, want)
+		}
 	}
 }
 
@@ -992,9 +994,14 @@ func TestWriteTypedColumnsParity(t *testing.T) {
 		}
 		for n := 0; n < 100; n++ {
 			cols, text := typedColumns(rng)
+			crlf := n%2 == 1
+			opts := []Option{WithDelimiter(delim)}
+			if crlf {
+				opts = append(opts, WithCRLF())
+			}
 
 			var got, want bytes.Buffer
-			w := NewWriter(&got, WithDelimiter(delim), WithMaxBufferSize(1<<20))
+			w := NewWriter(&got, append(opts, WithMaxBufferSize(1<<20))...)
 			if err := w.Write(cols...); err != nil {
 				t.Fatalf("delimiter %q: Write() = %v", delim, err)
 			}
@@ -1003,6 +1010,7 @@ func TestWriteTypedColumnsParity(t *testing.T) {
 			}
 			std := csv.NewWriter(&want)
 			std.Comma = rune(delim)
+			std.UseCRLF = crlf
 			if err := std.Write(text); err != nil {
 				t.Fatal(err)
 			}
@@ -1013,10 +1021,10 @@ func TestWriteTypedColumnsParity(t *testing.T) {
 
 			// The limit applies to the exact size of the record.
 			size := got.Len()
-			if err := NewWriter(io.Discard, WithDelimiter(delim), WithMaxBufferSize(size)).Write(cols...); err != nil {
+			if err := NewWriter(io.Discard, append(opts, WithMaxBufferSize(size))...).Write(cols...); err != nil {
 				t.Fatalf("delimiter %q, limit %d: Write() = %v for %q", delim, size, err, got.String())
 			}
-			if err := NewWriter(io.Discard, WithDelimiter(delim), WithMaxBufferSize(size-1)).Write(cols...); err != ErrRecordTooLarge {
+			if err := NewWriter(io.Discard, append(opts, WithMaxBufferSize(size-1))...).Write(cols...); err != ErrRecordTooLarge {
 				t.Fatalf("delimiter %q, limit %d: Write() = %v, want %v for %q", delim, size-1, err, ErrRecordTooLarge, got.String())
 			}
 		}
@@ -1035,8 +1043,13 @@ func TestWriteManyRecordsParity(t *testing.T) {
 		if round%2 == 1 {
 			out = buffered
 		}
-		w := NewWriter(out, WithBufferSize(1+rng.Intn(3000)/(1+round%7)), WithFieldsPerRecord(-1))
+		opts := []Option{WithBufferSize(1 + rng.Intn(3000)/(1+round%7)), WithFieldsPerRecord(-1)}
+		if round%3 == 2 {
+			opts = append(opts, WithCRLF())
+		}
+		w := NewWriter(out, opts...)
 		std := csv.NewWriter(&want)
+		std.UseCRLF = round%3 == 2
 		for n := 0; n < 300; n++ {
 			fields := make([]string, 1+rng.Intn(12))
 			cols := make([]Column, len(fields))
@@ -1099,7 +1112,11 @@ func TestWriteFailedValuerWritesNothing(t *testing.T) {
 	// A first field longer than the buffer does not change the result.
 	for _, first := range []string{"half", strings.Repeat("x", 10000)} {
 		for _, shared := range []bool{false, true} {
-			for _, opts := range [][]Option{nil, {WithMaxBufferSize(1 << 20)}} {
+			for _, mode := range []struct {
+				opts []Option
+				want string
+			}{{nil, "ok,1\n"}, {[]Option{WithMaxBufferSize(1 << 20)}, "ok,1\n"}, {[]Option{WithCRLF()}, "ok,1\r\n"}} {
+				opts := mode.opts
 				var buf bytes.Buffer
 				var out io.Writer = &buf
 				bw := bufio.NewWriter(&buf)
@@ -1119,7 +1136,7 @@ func TestWriteFailedValuerWritesNothing(t *testing.T) {
 				if err := bw.Flush(); err != nil {
 					t.Fatal(err)
 				}
-				if got, want := buf.String(), "ok,1\n"; got != want {
+				if got, want := buf.String(), mode.want; got != want {
 					t.Errorf("%d bytes, shared %v, %d options: got %.40q, want %q", len(first), shared, len(opts), got, want)
 				}
 			}

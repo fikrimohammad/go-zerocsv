@@ -612,6 +612,14 @@ func (w *Writer) crlfFields(b []byte) []byte {
 // appendQuoted appends field to b in quotes, doubling each quote in it.
 func appendQuoted(b []byte, field string) []byte {
 	b = append(b, '"')
+	if len(field) < 8 {
+		for i := 0; i < len(field); i++ {
+			if b = append(b, field[i]); field[i] == '"' {
+				b = append(b, '"')
+			}
+		}
+		return append(b, '"')
+	}
 	for {
 		i := strings.IndexByte(field, '"')
 		if i < 0 {
