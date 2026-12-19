@@ -23,9 +23,8 @@ The Writer takes typed columns, such as `ColumnInt(42)` or
 **Use go-zerocsv when** you read or write many records, for example large
 imports or exports, and memory use or garbage collection matters.
 
-**Use `encoding/csv` when** you need a feature go-zerocsv doesn't have:
-comment lines, trimming leading spaces, error positions (line and column), or
-writing `\r\n` inside fields. See
+**Use `encoding/csv` when** you need a delimiter or comment character longer
+than one byte, such as `'§'`. See
 [Differences from `encoding/csv`](#differences-from-encodingcsv).
 
 ## Contents
@@ -301,8 +300,14 @@ usually doesn't allocate.
 When you can't continue, every later call returns the same error. `Error()` on
 the Reader or Writer returns the first error that stopped it, or nil. On the
 Reader, it also returns a bad-quote error after reading has continued past it. Compare errors with `errors.Is`, for example
-`errors.Is(err, zerocsv.ErrFieldCount)`. They are this package's own values, so
-they don't match `encoding/csv`'s errors.
+`errors.Is(err, zerocsv.ErrFieldCount)`. `ErrBareQuote`, `ErrQuote` and
+`ErrFieldCount` are the same values as in `encoding/csv`, so
+`errors.Is(err, csv.ErrFieldCount)` matches too.
+
+`Read` returns these three errors in a `*csv.ParseError`, with the same line
+and column as `encoding/csv`. Get it with `errors.As`. The Reader reuses it, so,
+like the record, it is valid until the next call; copy the values you need.
+The errors that `ReadAll` and `Error()` return stay valid.
 
 A quote error doesn't come with a record. A misplaced quote can hide where a
 row really ends, so if partial data is not acceptable, stop at the first
@@ -312,6 +317,7 @@ error. If you skip bad rows instead, handle the errors like this:
 package main
 
 import (
+	"encoding/csv"
 	"errors"
 	"fmt"
 	"io"
@@ -331,7 +337,10 @@ func main() {
 		case err == io.EOF:
 			return
 		case errors.Is(err, zerocsv.ErrBareQuote), errors.Is(err, zerocsv.ErrQuote):
-			fmt.Println("skipped a row:", err)
+			var pe *csv.ParseError
+			if errors.As(err, &pe) {
+				fmt.Printf("skipped line %d: %v\n", pe.StartLine, pe.Err)
+			}
 			continue
 		case errors.Is(err, zerocsv.ErrFieldCount):
 			fmt.Println("wrong number of fields:", rec.Strings())
@@ -349,7 +358,7 @@ Output:
 ```text
 row: [id name]
 row: [1 Alice]
-skipped a row: bare " in non-quoted field
+skipped line 3: bare " in non-quoted-field
 wrong number of fields: [3 Carol extra]
 row: [4 Dave]
 ```
@@ -514,13 +523,18 @@ it applies to.
 | `WithDelimiter(d byte)` | Reader, Writer | `','` | Field delimiter, for example `'\t'` or `';'`. Must be a single ASCII byte other than NUL, `"`, `\r` and `\n`; any other value makes every call return `ErrInvalidDelim` |
 | `WithFieldsPerRecord(n int)` | Reader, Writer | `0` | `n > 0`: every record must have `n` fields. `0`: every record must have as many fields as the first. `n < 0`: no check. A mismatch returns `ErrFieldCount` |
 | `WithLazyQuotes()` | Reader | Off | A bare `"` in an unquoted field, or a `"` that isn't doubled in a quoted field, is read as text instead of returning `ErrBareQuote` or `ErrQuote` |
-| `WithCRLF()` | Writer | Off | Ends each record with `\r\n` instead of `\n`. Line breaks inside fields are written unchanged |
+| `WithComment(c byte)` | Reader | None | Skips lines that start with `c`, as `Comment` in `encoding/csv`. A `c` after leading space or inside a quoted field is part of the field. `c` must be a single ASCII byte other than the delimiter, NUL, `"`, `\r` and `\n`; any other value makes every call return `ErrInvalidDelim` |
+| `WithTrimLeadingSpace()` | Reader | Off | Ignores Unicode white space at the start of each field, as `TrimLeadingSpace` in `encoding/csv`, including a delimiter that is white space, such as `'\t'` |
+| `WithCRLF()` | Writer | Off | Ends each record with `\r\n` instead of `\n`. As with `encoding/csv`'s `UseCRLF`, a `\n` inside a field is written as `\r\n` and a `\r` inside a field is dropped |
 | `WithBufferSize(n int)` | Reader, Writer | `4096` | Initial buffer size in bytes. The Reader's buffer grows for larger records; the Writer's grows or writes a larger record in parts, see [Memory use](#memory-use) |
 | `WithMaxBufferSize(n int)` | Reader, Writer | No limit | Maximum record size in bytes. A larger record returns `ErrRecordTooLarge`. The Reader's buffer never grows beyond `n`; the Writer can briefly use more while it adds the field that exceeds it |
 
 `FieldsPerRecord()` on the Reader or Writer returns the expected number of
 fields. With the default it is `0` until the first record, then that record's
-field count.
+field count. As in `encoding/csv`, `InputOffset()` on the Reader returns the
+number of input bytes read up to the end of the last record, and
+`FieldPos(i)` returns the line and column on which field `i` of the last record
+starts.
 
 ## Differences from `encoding/csv`
 
@@ -531,19 +545,14 @@ both libraries on random input. These are the differences:
 | | `encoding/csv` | go-zerocsv |
 |---|---|---|
 | Record from `Read` | A new `[]string`, or a reused one with `ReuseRecord` | A `Record` that is valid until the next `Read` |
-| Error position | `*csv.ParseError` with line and column | The plain error value, such as `ErrBareQuote`, without a position |
+| `*csv.ParseError` from `Read` | A new value for each error | One value, reused by the next call |
 | `ReadAll` on error | Returns no records | Returns the records read before the error |
 | A bad quote in the first row, with the default field count | Expects as many fields as came before the quote | The row doesn't set the field count; the next good row does |
-| Line breaks in fields with CRLF output | `UseCRLF` writes `\n` inside a field as `\r\n` and drops a lone `\r` | `WithCRLF` writes fields unchanged |
 | Values to write | `[]string` | Typed `Column` values, formatted by the Writer |
 
-`encoding/csv` features that go-zerocsv doesn't have:
-
-- `Comment`: lines starting with a comment character
-- `TrimLeadingSpace`
-- `FieldPos` and `InputOffset`
-- Delimiters longer than one byte, such as `'§'`. go-zerocsv supports only
-  single-byte delimiters, such as `,`, `;`, tab and `|`.
+go-zerocsv doesn't support delimiters and comment characters longer than one
+byte, such as `'§'`. It supports single-byte delimiters, such as `,`, `;`, tab
+and `|`.
 
 `Reader` and `Writer` are not safe for concurrent use, the same as in
 `encoding/csv`. Use one per goroutine.
