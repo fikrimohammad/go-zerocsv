@@ -413,7 +413,7 @@ func TestReadAllRecordsStayValid(t *testing.T) {
 
 	r := NewReader(strings.NewReader(in.String()))
 	first, err := r.ReadAll()
-	if err != ErrBareQuote {
+	if !errors.Is(err, ErrBareQuote) {
 		t.Fatalf("first ReadAll() = %v, want %v", err, ErrBareQuote)
 	}
 	second, err := r.ReadAll()

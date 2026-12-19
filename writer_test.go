@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/iotest"
 	"unsafe"
 )
 
@@ -325,6 +326,87 @@ func TestWriteCRLF(t *testing.T) {
 	}
 }
 
+func TestWriteCRLFLineBreaks(t *testing.T) {
+	tests := []struct {
+		field string
+		crlf  bool
+		want  string
+	}{
+		{"abc\ndef", true, "\"abc\r\ndef\"\r\n"},
+		{"abc\rdef", true, "\"abcdef\"\r\n"},
+		{"abc\r\ndef", true, "\"abc\r\ndef\"\r\n"},
+		{"abc\rdef", false, "\"abc\rdef\"\n"},
+	}
+	for _, tt := range tests {
+		var opts []Option
+		if tt.crlf {
+			opts = append(opts, WithCRLF())
+		}
+		for _, col := range []Column{ColumnString(tt.field), ColumnBytes([]byte(tt.field)), ColumnValuer(testFieldValuer{tt.field})} {
+			var buf bytes.Buffer
+			w := NewWriter(&buf, opts...)
+			if err := w.Write(col); err != nil {
+				t.Fatalf("Write(%q): %v", tt.field, err)
+			}
+			if err := w.Flush(); err != nil {
+				t.Fatalf("Flush: %v", err)
+			}
+			if got := buf.String(); got != tt.want {
+				t.Errorf("CRLF %v, column kind %d, field %q: got %q, want %q", tt.crlf, col.Kind(), tt.field, got, tt.want)
+			}
+		}
+	}
+}
+
+func TestWriteCRLFLargeField(t *testing.T) {
+	field := strings.Repeat(strings.Repeat("x", 99)+"\n", 1000)
+	var want bytes.Buffer
+	std := csv.NewWriter(&want)
+	std.UseCRLF = true
+	if err := std.Write([]string{"a", field, "b"}); err != nil {
+		t.Fatal(err)
+	}
+	std.Flush()
+	for _, out := range []func(*bytes.Buffer) io.Writer{
+		func(b *bytes.Buffer) io.Writer { return b },
+		func(b *bytes.Buffer) io.Writer { return iotest.TruncateWriter(b, 1<<30) },
+	} {
+		var got bytes.Buffer
+		w := NewWriter(out(&got), WithCRLF())
+		if err := w.Write(ColumnString("a"), ColumnString(field), ColumnString("b")); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		if got.String() != want.String() {
+			t.Fatalf("output differs from encoding/csv with UseCRLF: %d bytes, want %d", got.Len(), want.Len())
+		}
+	}
+}
+
+func TestWriteCRLFSizeLimit(t *testing.T) {
+	var buf bytes.Buffer
+	w := NewWriter(&buf, WithCRLF(), WithMaxBufferSize(7))
+	if err := w.Write(ColumnString("a\nb")); !errors.Is(err, ErrRecordTooLarge) {
+		t.Fatalf("Write error = %v, want ErrRecordTooLarge", err)
+	}
+	if err := w.Flush(); !errors.Is(err, ErrRecordTooLarge) {
+		t.Fatalf("Flush error = %v, want ErrRecordTooLarge", err)
+	}
+	if buf.Len() != 0 {
+		t.Fatalf("wrote %q, want nothing", buf.String())
+	}
+	buf.Reset()
+	w = NewWriter(&buf, WithCRLF(), WithMaxBufferSize(8))
+	if err := w.Write(ColumnString("a\nb")); err != nil {
+		t.Fatalf("Write with a limit of 8: %v", err)
+	}
+	if err := w.Flush(); err != nil || buf.String() != "\"a\r\nb\"\r\n" {
+		t.Fatalf("got %q, %v; want \"a\r\nb\"\r\n", buf.String(), err)
+	}
+}
+
 func TestWriteCombinedOptions(t *testing.T) {
 	var buf bytes.Buffer
 	w := NewWriter(&buf, WithDelimiter(';'), WithCRLF())
@@ -583,20 +665,27 @@ func TestFirstWriteZeroAllocs(t *testing.T) {
 }
 
 // FuzzWriterConformance verifies that writing arbitrary string fields produces
-// byte-identical output to encoding/csv.
+// byte-identical output to encoding/csv, with and without CRLF, including
+// buffers smaller than a field.
 func FuzzWriterConformance(f *testing.F) {
-	f.Add("", "", "")
-	f.Add("a,b", `"q"`, "multi\nline")
-	f.Add(" leading", "trailing ", `\.`)
-	f.Add("tab\tvalue", "üñïçø∂é", "日本語")
+	f.Add("", "", "", false, uint8(255))
+	f.Add("a,b", `"q"`, "multi\nline", false, uint8(255))
+	f.Add(" leading", "trailing ", `\.`, false, uint8(255))
+	f.Add("tab\tvalue", "üñïçø∂é", "日本語", false, uint8(255))
+	f.Add("a\r\nb", "c\rd", "\"e\nf\"", true, uint8(3))
 
-	f.Fuzz(func(t *testing.T, a, b, c string) {
+	f.Fuzz(func(t *testing.T, a, b, c string, crlf bool, bufSize uint8) {
 		rec := []string{a, b, c}
 		cols := []Column{ColumnString(a), ColumnString(b), ColumnString(c)}
 
 		var ours, std bytes.Buffer
-		wo := NewWriter(&ours)
+		opts := []Option{WithBufferSize(1 + int(bufSize))}
+		if crlf {
+			opts = append(opts, WithCRLF())
+		}
+		wo := NewWriter(&ours, opts...)
 		ws := csv.NewWriter(&std)
+		ws.UseCRLF = crlf
 
 		if err := wo.Write(cols...); err != nil {
 			t.Fatalf("zerocsv Write: %v", err)
@@ -1182,12 +1271,12 @@ func TestWriteRandomParity(t *testing.T) {
 	tokens := []string{
 		"", "a", "abc", "with,comma", `quo"te`, "line\nbreak", "\r", " lead", `\.`, "日本",
 		strings.Repeat("x", 300), strings.Repeat(`ab"`, 200), strings.Repeat("y", 5000),
-		strings.Repeat("z,", 3000), `"` + strings.Repeat(`""`, 700),
+		strings.Repeat("z,", 3000), `"` + strings.Repeat(`""`, 700), "a\r\nb", "\n\r\n\r",
+		strings.Repeat("ab\ncd\r\"", 700),
 	}
 	bufSizes := []int{1, 2, 7, 16, 64, 300, 4096}
 	rng := rand.New(rand.NewSource(3))
 	for i := 0; i < 3000; i++ {
-		// WithCRLF writes line breaks in fields unchanged, unlike encoding/csv.
 		crlf := rng.Intn(4) == 0
 		var rows [][]Column
 		var recs [][]string
@@ -1196,9 +1285,6 @@ func TestWriteRandomParity(t *testing.T) {
 			var rec []string
 			for f := rng.Intn(6); f >= 0; f-- {
 				text := tokens[rng.Intn(len(tokens))]
-				if crlf && strings.ContainsAny(text, "\r\n") {
-					text = "crlf"
-				}
 				switch rng.Intn(8) {
 				case 0:
 					row = append(row, ColumnValuer(testFieldValuer{text}))

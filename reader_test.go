@@ -55,7 +55,9 @@ func readAllStdlib(input string) ([][]string, error) {
 }
 
 // compareReaders reads r and std side by side to the end of an input of the
-// given size, continuing after errors, and returns the first difference.
+// given size, continuing after errors, and returns the first difference. The
+// input offset after a quote error may be behind that of std, which reads to
+// the end of the bad line before it returns.
 func compareReaders(r *Reader, std *csv.Reader, size int) error {
 	// Every call but the last consumes at least one byte of input.
 	for i := 0; i <= size; i++ {
@@ -63,6 +65,21 @@ func compareReaders(r *Reader, std *csv.Reader, size int) error {
 		rec, err := r.Read()
 		if errorCategory(err) != errorCategory(wantErr) {
 			return fmt.Errorf("call %d: got err %v, want %v", i, err, wantErr)
+		}
+		var pe, wantPE *csv.ParseError
+		if errors.As(wantErr, &wantPE) {
+			if !errors.As(err, &pe) {
+				return fmt.Errorf("call %d: got err %v, want a *csv.ParseError", i, err)
+			}
+			if pe.StartLine != wantPE.StartLine || pe.Line != wantPE.Line || pe.Column != wantPE.Column {
+				return fmt.Errorf("call %d: got err %v (start line %d), want %v (start line %d)", i, err, pe.StartLine, wantErr, wantPE.StartLine)
+			}
+		}
+		got := r.InputOffset()
+		wantOffset, ok := stdInputOffset(std)
+		quoteErr := errors.Is(err, ErrBareQuote) || errors.Is(err, ErrQuote)
+		if ok && got != wantOffset && (!quoteErr || got >= wantOffset) {
+			return fmt.Errorf("call %d (%v): input offset %d, want %d", i, err, got, wantOffset)
 		}
 		if err == io.EOF {
 			return nil
@@ -72,6 +89,14 @@ func compareReaders(r *Reader, std *csv.Reader, size int) error {
 		}
 		if got := rec.Strings(); !reflect.DeepEqual(got, want) {
 			return fmt.Errorf("call %d: got %q, want %q", i, got, want)
+		}
+		// Field 0 again, after the others, starts FieldPos over.
+		for k := 0; k <= len(want); k++ {
+			f := k % len(want)
+			line, col := r.FieldPos(f)
+			if wantLine, wantCol := std.FieldPos(f); line != wantLine || col != wantCol {
+				return fmt.Errorf("call %d: field %d of %q at %d:%d, want %d:%d", i, f, want, line, col, wantLine, wantCol)
+			}
 		}
 	}
 	return errors.New("no end of input")
@@ -569,24 +594,39 @@ func FuzzReaderConformance(f *testing.F) {
 	})
 }
 
-// FuzzReaderBuffering compares reading with any buffer size and read size with
-// encoding/csv.
+// FuzzReaderBuffering compares reading with any buffer size, read size and
+// reading options with encoding/csv. The bits of flags turn on lazy quotes,
+// trimming of leading space, '#' as the comment character, and '\t' as the
+// delimiter.
 func FuzzReaderBuffering(f *testing.F) {
 	for i, s := range conformanceSeeds {
-		f.Add([]byte(s), uint16(i), uint8(i), i%2 == 0)
+		f.Add([]byte(s), uint16(i), uint8(i), uint8(i))
 	}
-	f.Add([]byte("a,b\n"+strings.Repeat("long ", 40)+",\"q\"\"uoted\",c\n"), uint16(64), uint8(50), false)
-	f.Fuzz(func(t *testing.T, data []byte, bufSize uint16, readSize uint8, lazy bool) {
+	f.Add([]byte("a,b\n"+strings.Repeat("long ", 40)+",\"q\"\"uoted\",c\n"), uint16(64), uint8(50), uint8(0))
+	f.Add([]byte("#c\n a,\t\"b\"\n\u3000x\t\ty\r\n  \n"), uint16(3), uint8(2), uint8(14))
+	f.Fuzz(func(t *testing.T, data []byte, bufSize uint16, readSize uint8, flags uint8) {
 		std := csv.NewReader(bytes.NewReader(data))
 		std.FieldsPerRecord = -1
-		std.LazyQuotes = lazy
 		opts := []Option{WithFieldsPerRecord(-1), WithBufferSize(1 + int(bufSize))}
-		if lazy {
+		if flags&1 != 0 {
+			std.LazyQuotes = true
 			opts = append(opts, WithLazyQuotes())
+		}
+		if flags&2 != 0 {
+			std.TrimLeadingSpace = true
+			opts = append(opts, WithTrimLeadingSpace())
+		}
+		if flags&4 != 0 {
+			std.Comment = '#'
+			opts = append(opts, WithComment('#'))
+		}
+		if flags&8 != 0 {
+			std.Comma = '\t'
+			opts = append(opts, WithDelimiter('\t'))
 		}
 		r := NewReader(&chunkedReader{data: data, step: 1 + int(readSize)}, opts...)
 		if err := compareReaders(r, std, len(data)); err != nil {
-			t.Fatalf("lazy=%v, buffer %d, reads of %d, input %q: %v", lazy, 1+int(bufSize), 1+int(readSize), data, err)
+			t.Fatalf("flags %04b, buffer %d, reads of %d, input %q: %v", flags&15, 1+int(bufSize), 1+int(readSize), data, err)
 		}
 	})
 }
@@ -1164,7 +1204,7 @@ func TestReadContinuesAfterBadQuote(t *testing.T) {
 				r := NewReader(src, tt.opts...)
 				for i, want := range tt.want {
 					rec, err := r.Read()
-					if err != want.err {
+					if !errors.Is(err, want.err) {
 						t.Fatalf("call %d: got err %v, want %v", i, err, want.err)
 					}
 					if got := rec.Strings(); len(got) != len(want.row) || len(got) > 0 && !reflect.DeepEqual(got, want.row) {
@@ -1205,7 +1245,7 @@ func TestErrorKeepsFirstBadQuote(t *testing.T) {
 	}
 	for i := 0; i < 4; i++ {
 		_, _ = r.Read()
-		if err := r.Error(); err != ErrBareQuote {
+		if err := r.Error(); !errors.Is(err, ErrBareQuote) {
 			t.Fatalf("call %d: Error() = %v, want %v", i, err, ErrBareQuote)
 		}
 	}
@@ -1218,7 +1258,7 @@ func TestReadAllContinuesAfterBadQuote(t *testing.T) {
 		err error
 	}{{"a", ErrBareQuote}, {"b", nil}} {
 		records, err := r.ReadAll()
-		if err != want.err {
+		if !errors.Is(err, want.err) {
 			t.Fatalf("call %d: got err %v, want %v", i, err, want.err)
 		}
 		if len(records) != 1 || records[0].String(0) != want.row {
@@ -1229,7 +1269,7 @@ func TestReadAllContinuesAfterBadQuote(t *testing.T) {
 
 func TestReadBadFirstRow(t *testing.T) {
 	r := NewReader(strings.NewReader("a,b\"c\nd,e\nf,g\n"))
-	if _, err := r.Read(); err != ErrBareQuote {
+	if _, err := r.Read(); !errors.Is(err, ErrBareQuote) {
 		t.Fatalf("got err %v, want %v", err, ErrBareQuote)
 	}
 	if got := r.FieldsPerRecord(); got != 0 {
@@ -1245,6 +1285,276 @@ func TestReadBadFirstRow(t *testing.T) {
 		}
 		if rec.IsFirst() {
 			t.Errorf("record %q is marked as first, but the bad row was", want)
+		}
+	}
+}
+
+func TestErrorValuesAreThoseOfEncodingCSV(t *testing.T) {
+	tests := []struct {
+		input     string
+		ours, std error
+	}{
+		{"a\"b\n", ErrBareQuote, csv.ErrBareQuote},
+		{"\"a\"b\n", ErrQuote, csv.ErrQuote},
+		{"a,b\nc\n", ErrFieldCount, csv.ErrFieldCount},
+	}
+	for _, tt := range tests {
+		r := NewReader(strings.NewReader(tt.input))
+		var err error
+		for err == nil {
+			_, err = r.Read()
+		}
+		if !errors.Is(err, tt.ours) || !errors.Is(err, tt.std) {
+			t.Errorf("%q: got %v, want an error that matches both %v values", tt.input, err, tt.std)
+		}
+	}
+}
+
+func TestInputOffset(t *testing.T) {
+	tests := []struct {
+		input string
+		want  []int64 // after each call, up to and including io.EOF
+	}{
+		{"a,b\r\nc,d\r\n", []int64{5, 10, 10}},
+		{"a,b\nc,x\"y\nd,e\n", []int64{4, 10, 14, 14}},
+		{"a,b\n\n\nd\n", []int64{4, 8, 8}},
+		{"a,b\nc,\"xy\nd,e\n", []int64{4, 14, 14}},
+		{"a,b", []int64{3, 3}},
+		{"", []int64{0}},
+	}
+	for _, tt := range tests {
+		for _, oneByte := range []bool{false, true} {
+			var src io.Reader = strings.NewReader(tt.input)
+			if oneByte {
+				src = iotest.OneByteReader(src)
+			}
+			r := NewReader(src, WithFieldsPerRecord(-1))
+			if got := r.InputOffset(); got != 0 {
+				t.Fatalf("%q: offset before reading = %d, want 0", tt.input, got)
+			}
+			for i, want := range tt.want {
+				_, err := r.Read()
+				if oneByte && (errors.Is(err, ErrBareQuote) || errors.Is(err, ErrQuote)) {
+					// The end of the bad line has not been received yet.
+					continue
+				}
+				if got := r.InputOffset(); got != want {
+					t.Errorf("%q (one byte %v): offset after call %d (%v) = %d, want %d", tt.input, oneByte, i, err, got, want)
+				}
+			}
+		}
+	}
+}
+
+func TestReadCommentLines(t *testing.T) {
+	tests := []struct {
+		name  string
+		input string
+		want  [][]string
+		first []bool
+	}{
+		{"among records", "#x\na,b\n #y\n", [][]string{{"a", "b"}, {" #y"}}, []bool{true, false}},
+		{"inside a quoted field", "\"a\n#b\"\n", [][]string{{"a\n#b"}}, []bool{true}},
+		{"several and at the end", "#1\n#2\r\na\n#3\n\n#4", [][]string{{"a"}}, []bool{true}},
+		{"after a bad row", "x\"y\n#c\nz\n", [][]string{{"z"}}, []bool{false}},
+		{"long comment", "#" + strings.Repeat("c", 10000) + "\nq\n", [][]string{{"q"}}, []bool{true}},
+	}
+	for _, tt := range tests {
+		for _, oneByte := range []bool{false, true} {
+			var src io.Reader = strings.NewReader(tt.input)
+			if oneByte {
+				src = iotest.OneByteReader(src)
+			}
+			r := NewReader(src, WithComment('#'), WithFieldsPerRecord(-1), WithBufferSize(16))
+			var got [][]string
+			var first []bool
+			for {
+				rec, err := r.Read()
+				if err == io.EOF {
+					break
+				}
+				if errors.Is(err, ErrBareQuote) {
+					continue
+				}
+				if err != nil {
+					t.Fatalf("%s: %v", tt.name, err)
+				}
+				got, first = append(got, rec.Strings()), append(first, rec.IsFirst())
+			}
+			if !reflect.DeepEqual(got, tt.want) || !reflect.DeepEqual(first, tt.first) {
+				t.Errorf("%s (one byte %v): got %q, first %v; want %q, first %v", tt.name, oneByte, got, first, tt.want, tt.first)
+			}
+		}
+	}
+	rows, err := readAllZerocsv(t, "#x,y\n")
+	if err != nil || !reflect.DeepEqual(rows, [][]string{{"#x", "y"}}) {
+		t.Errorf("without a comment character: got %q, %v", rows, err)
+	}
+	for _, opts := range [][]Option{
+		{WithComment(';'), WithDelimiter(';')},
+		{WithComment('"')}, {WithComment('\r')}, {WithComment('\n')}, {WithComment(0x80)},
+	} {
+		r := NewReader(strings.NewReader("a\n"), opts...)
+		for i := 0; i < 2; i++ {
+			if _, err := r.Read(); err != ErrInvalidDelim {
+				t.Errorf("call %d: got %v, want ErrInvalidDelim", i, err)
+			}
+		}
+	}
+}
+
+func TestReadTrimLeadingSpace(t *testing.T) {
+	tests := []struct {
+		name  string
+		input string
+		opts  []Option
+		want  [][]string
+	}{
+		{"spaces and a quoted field", "a,  b,\t\"c\"\n", nil, [][]string{{"a", "b", "c"}}},
+		{"tab delimiter", "a\t\tb\n", []Option{WithDelimiter('\t')}, [][]string{{"a", "b"}}},
+		{"empty last field", "a,   \n", nil, [][]string{{"a", ""}}},
+		{"line of spaces", "   \nb\n", nil, [][]string{{""}, {"b"}}},
+		{"CRLF and bare CR", "a, \r\n\rb,\r c\r\n", nil, [][]string{{"a", ""}, {"b", "c"}}},
+		{"Unicode space", "a, 　b\n", nil, [][]string{{"a", "b"}}},
+		{"spaces at the end", "a\n  ", nil, [][]string{{"a"}, {""}}},
+		{"inner spaces kept", " a b , c \n", nil, [][]string{{"a b ", "c "}}},
+	}
+	for _, tt := range tests {
+		for _, oneByte := range []bool{false, true} {
+			var src io.Reader = strings.NewReader(tt.input)
+			if oneByte {
+				src = iotest.OneByteReader(src)
+			}
+			r := NewReader(src, append([]Option{WithTrimLeadingSpace(), WithFieldsPerRecord(-1)}, tt.opts...)...)
+			var got [][]string
+			for {
+				rec, err := r.Read()
+				if err == io.EOF {
+					break
+				}
+				if err != nil {
+					t.Fatalf("%s: %v", tt.name, err)
+				}
+				got = append(got, rec.Strings())
+			}
+			if !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("%s (one byte %v): got %q, want %q", tt.name, oneByte, got, tt.want)
+			}
+		}
+	}
+	r := NewReader(strings.NewReader("x, 1500.50\n"), WithTrimLeadingSpace())
+	rec, err := r.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var name string
+	var amount float64
+	if err := rec.Scan(&name, &amount); err != nil || name != "x" || amount != 1500.50 {
+		t.Fatalf("Scan = %v, %q, %v", err, name, amount)
+	}
+}
+
+func TestParseErrorPositions(t *testing.T) {
+	tests := []struct {
+		name, input         string
+		want                error
+		start, line, column int
+		offset              int64
+	}{
+		{"bare quote", "a,b\nc,x\"y\nd,e\n", ErrBareQuote, 2, 2, 4, 10},
+		{"quote in a field over two lines", "\"x\ny\"z\nd\n", ErrQuote, 1, 2, 2, 7},
+		{"quote left open", "a,b\nc,\"xy\nd,e\n", ErrQuote, 2, 3, 5, 14},
+		{"field count", "a,b\nc\n", ErrFieldCount, 2, 2, 1, 6},
+	}
+	for _, tt := range tests {
+		r := NewReader(strings.NewReader(tt.input))
+		var err error
+		for err == nil {
+			_, err = r.Read()
+		}
+		var pe *csv.ParseError
+		if !errors.As(err, &pe) || !errors.Is(err, tt.want) {
+			t.Fatalf("%s: got %v, want a *csv.ParseError with %v", tt.name, err, tt.want)
+		}
+		if pe.StartLine != tt.start || pe.Line != tt.line || pe.Column != tt.column {
+			t.Errorf("%s: got %d, %d:%d, want %d, %d:%d", tt.name, pe.StartLine, pe.Line, pe.Column, tt.start, tt.line, tt.column)
+		}
+		if got := r.InputOffset(); got != tt.offset {
+			t.Errorf("%s: input offset %d, want %d", tt.name, got, tt.offset)
+		}
+	}
+}
+
+func TestParseErrorIsReused(t *testing.T) {
+	r := NewReader(strings.NewReader("a\nx\"y\nb\nz\"w\n"))
+	var first *csv.ParseError
+	for i := 0; i < 2; i++ {
+		if _, err := r.Read(); err != nil && !errors.As(err, &first) {
+			t.Fatal(err)
+		}
+	}
+	if first == nil || first.Line != 2 {
+		t.Fatalf("first error = %v, want one on line 2", first)
+	}
+	if _, err := r.Read(); err != nil {
+		t.Fatal(err)
+	}
+	_, err := r.Read()
+	var second *csv.ParseError
+	if !errors.As(err, &second) || second != first || first.Line != 4 {
+		t.Fatalf("second error %v: want the same *csv.ParseError, now on line 4", err)
+	}
+	var kept *csv.ParseError
+	if !errors.As(r.Error(), &kept) || kept.Line != 2 || kept == first {
+		t.Fatalf("Error() = %v, want a separate error on line 2", r.Error())
+	}
+
+	recs, err := NewReader(strings.NewReader("a,b\nc\nd,e\nf\n")).ReadAll()
+	var pe *csv.ParseError
+	if len(recs) != 2 || !errors.As(err, &pe) || pe.Line != 2 || recs[1].Error() != err {
+		t.Fatalf("ReadAll = %d records, %v", len(recs), err)
+	}
+}
+
+// TestRowLine checks the line on which each row starts against FieldPos of
+// encoding/csv, for every read size from 1 to 64 bytes, with and without a
+// comment character.
+func TestRowLine(t *testing.T) {
+	inputs := []string{
+		"a,b\r\nc,d\r\n",
+		"\"x\ny\",z\n\"p\r\nq\nr\",s\nt,u\n",
+		"a\n\n\r\n\nb\n\n",
+		"\"" + strings.Repeat("long\n", 30) + "\",\"q\"\"\n\",x\n" + strings.Repeat("k", 100) + "\nend\n",
+		"#c\na\n#\"x\ny\"\n\"m\nn\"\n",
+		"x\"y\nz\n\"bad\nq\"w\nok\n",
+		"\"e\"\"\n\"\"\nf\",g\n" + strings.Repeat("\"a\nb\",", 20) + "c\nd\n",
+	}
+	for _, input := range inputs {
+		for step := 1; step <= 128; step++ {
+			comment := rune(0)
+			if step > 64 {
+				comment = '#'
+			}
+			std := csv.NewReader(strings.NewReader(input))
+			std.FieldsPerRecord, std.Comment = -1, comment
+			r := NewReader(&chunkedReader{data: []byte(input), step: (step-1)%64 + 1}, WithFieldsPerRecord(-1), WithComment(byte(comment)))
+			for call := 0; ; call++ {
+				_, wantErr := std.Read()
+				_, err := r.Read()
+				if errorCategory(err) != errorCategory(wantErr) {
+					t.Fatalf("%q, reads of %d, call %d: got %v, want %v", input, step, call, err, wantErr)
+				}
+				if err != nil {
+					if err == io.EOF {
+						break
+					}
+					continue
+				}
+				want, _ := std.FieldPos(0)
+				if got, _ := r.FieldPos(0); got != want {
+					t.Fatalf("%q, reads of %d, comment %q, call %d: row starts on line %d, want %d", input, (step-1)%64+1, comment, call, got, want)
+				}
+			}
 		}
 	}
 }
