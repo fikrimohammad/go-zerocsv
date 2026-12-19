@@ -4,11 +4,15 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"sync"
 )
 
 // Reader reads CSV records, reusing its buffers for every record. Read returns
 // one record at a time without allocating. ReadAll returns all remaining
-// records, which stay valid.
+// records, which stay valid. At the end of the input or a final error, a
+// buffer of DefaultBufferSize bytes and the other memory of the Reader go back
+// to pools shared by all Readers and Writers, so a new Reader often allocates
+// nothing.
 type Reader struct {
 	options  // if fieldsPerRecord is 0, the first record sets it
 	r        io.Reader
@@ -23,14 +27,33 @@ type Reader struct {
 	skipLine  bool      // rest of the line at start belongs to a bad row
 	readErr   error     // read error that arrived with data; see fill
 
-	err        error       // sticky error
-	quoteErr   error       // first bad quote; reading continues after it
-	fields     [][]byte    // reused field views
-	fieldSpans []fieldSpan // field boundaries recorded by scan, consumed by decode
-	escapes    []escape    // fields that scanFast has to decode
-	decoded    []byte      // values of quoted fields decoded by parseFast
-	plain      span        // a range of buf without '\n' or '"', found by parseFast
+	err        error         // sticky error
+	quoteErr   error         // first bad quote; reading continues after it
+	fields     [][]byte      // reused field views
+	fieldSpans []fieldSpan   // field boundaries recorded by scan, consumed by decode
+	escapes    []escape      // fields that scanFast has to decode
+	decoded    []byte        // values of quoted fields decoded by parseFast
+	plain      span          // a range of buf without '\n' or '"', found by parseFast
+	slices     *readerSlices // entry of slicePool for the slices above, or nil
 }
+
+// readerSlices holds the slices of a Reader between uses, in slicePool.
+type readerSlices struct {
+	fields     [][]byte
+	fieldSpans []fieldSpan
+	escapes    []escape
+	decoded    []byte
+}
+
+// slicePool holds the slices of Readers that reached the end of their input.
+var slicePool = sync.Pool{New: func() any { return new(readerSlices) }}
+
+// Largest capacities of Reader.fields and Reader.decoded that release keeps in
+// slicePool.
+const (
+	maxPooledFields  = 1024
+	maxPooledDecoded = 64 << 10
+)
 
 // fieldSpan is the range [start, end) of a field in buf. closed reports
 // whether the range ends with a closing quote, which is not part of the value.
@@ -100,8 +123,7 @@ func (r *Reader) next() ([][]byte, error) {
 			// which can continue where it stopped.
 			if result == fastIncomplete && (r.start > 0 || r.end == 0) && !r.eof && r.readErr == nil {
 				if err := r.fill(); err != nil {
-					r.err = err
-					return nil, err
+					return nil, r.fail(err)
 				}
 				continue
 			}
@@ -128,17 +150,42 @@ func (r *Reader) next() ([][]byte, error) {
 			return fields, r.checkFieldCount(len(fields))
 		}
 		if r.eof {
+			r.release()
 			return nil, io.EOF
 		}
 		if r.readErr != nil {
-			r.err = r.readErr
-			return nil, r.err
+			return nil, r.fail(r.readErr)
 		}
 		if err := r.fill(); err != nil {
-			r.err = err
-			return nil, err
+			return nil, r.fail(err)
 		}
 	}
+}
+
+// fail makes err the final error of r and releases the buffers of r.
+func (r *Reader) fail(err error) error {
+	r.err = err
+	r.release()
+	return err
+}
+
+// release makes the buffers of r available to other Readers and Writers. It is
+// called when no record from Read can still be in use: at the end of the input
+// and at a final error, after which r parses nothing.
+func (r *Reader) release() {
+	if cap(r.buf) == DefaultBufferSize {
+		freeBuffer(r.buf[:0])
+	}
+	r.buf, r.start, r.end = nil, 0, 0
+	if s := r.slices; s != nil && cap(r.fields) <= maxPooledFields && cap(r.decoded) <= maxPooledDecoded {
+		fields := r.fields[:cap(r.fields)]
+		for i := range fields {
+			fields[i] = nil // the views must not keep other buffers in use
+		}
+		*s = readerSlices{fields[:0], r.fieldSpans[:0], r.escapes[:0], r.decoded[:0]}
+		slicePool.Put(s)
+	}
+	r.slices, r.fields, r.fieldSpans, r.escapes, r.decoded = nil, nil, nil, nil, nil
 }
 
 // Read reads one record from r. The returned Record provides zero-allocation
@@ -155,7 +202,9 @@ func (r *Reader) next() ([][]byte, error) {
 // to the end of the input. Any other error is final, and every later call
 // returns it.
 //
-// If no more records remain, Read returns a zero Record with io.EOF.
+// If no more records remain, Read returns a zero Record with io.EOF. The
+// record returned before is then no longer valid, as after any other call:
+// its memory is reused by other Readers and Writers.
 func (r *Reader) Read() (Record, error) {
 	fields, err := r.next()
 	if fields == nil {
@@ -479,7 +528,9 @@ func (r *Reader) fill() error {
 			if r.maxBuf > 0 && size > r.maxBuf {
 				size = r.maxBuf
 			}
-			r.buf = make([]byte, size)
+			s := slicePool.Get().(*readerSlices)
+			r.slices, r.fields, r.fieldSpans, r.escapes, r.decoded = s, s.fields, s.fieldSpans, s.escapes, s.decoded
+			r.buf = newBuffer(size)[:size]
 		} else {
 			if r.maxBuf > 0 && len(r.buf) >= r.maxBuf {
 				return ErrRecordTooLarge
@@ -490,6 +541,7 @@ func (r *Reader) fill() error {
 			}
 			nb := make([]byte, size)
 			copy(nb, r.buf)
+			freeBuffer(r.buf[:0])
 			r.buf = nb
 		}
 	}

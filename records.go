@@ -9,7 +9,8 @@ import (
 )
 
 // FieldScanner is implemented by types that parse themselves from the text of
-// a CSV field.
+// a CSV field. field is valid only during the call to ScanCSV: it can point
+// into the Reader's buffer. To keep it, copy it.
 type FieldScanner interface {
 	ScanCSV(field []byte) error
 }
@@ -17,10 +18,12 @@ type FieldScanner interface {
 // Record is a single CSV record.
 //
 // The fields of a Record returned by Read are only valid until the next call
-// to Read or ReadAll. Records returned by ReadAll stay valid. They share blocks
-// of memory of up to 48 KB, or more for a larger record. A block is freed when
-// none of its records is in use. Strings returns a copy that does not keep a
-// block in use.
+// to Read or ReadAll. This includes the call that returns io.EOF or a final
+// error, after which other Readers and Writers reuse the Reader's memory.
+//
+// Records returned by ReadAll stay valid. They share blocks of memory of up to
+// 48 KB, or more for a larger record. A block is freed when none of its records
+// is in use. Strings returns a copy that does not keep a block in use.
 type Record struct {
 	fields  [][]byte // fields of a record from Read
 	packed  []byte   // fields of a record from ReadAll, as recordStore.add stores them

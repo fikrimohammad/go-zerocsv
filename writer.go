@@ -481,7 +481,7 @@ func (w *Writer) WriteAll(rows [][]Column) error {
 
 // Flush writes any buffered data to the underlying writer and returns the
 // first error encountered while writing, if any. A buffer of
-// DefaultBufferSize bytes goes back to a pool shared by all Writers, and the
+// DefaultBufferSize bytes goes back to a pool shared by all Readers and Writers, and the
 // next Write takes one from it. A buffer of another size is kept.
 func (w *Writer) Flush() error {
 	err := w.writeOut()
