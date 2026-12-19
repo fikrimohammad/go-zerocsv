@@ -245,19 +245,6 @@ func (r *Reader) ReadAll() ([]Record, error) {
 	}
 }
 
-// checkFieldCount returns ErrFieldCount if n differs from the expected number
-// of fields. If that number is 0, it is set to n.
-func (r *Reader) checkFieldCount(n int) error {
-	if r.fieldsPerRecord > 0 {
-		if n != r.fieldsPerRecord {
-			return ErrFieldCount
-		}
-	} else if r.fieldsPerRecord == 0 {
-		r.fieldsPerRecord = n
-	}
-	return nil
-}
-
 // Error returns the first error encountered while reading, or nil if none has
 // occurred. A bad quote is still reported after Read has continued past it.
 // io.EOF and ErrFieldCount are not reported.
@@ -392,7 +379,7 @@ func (r *Reader) scan() (recEnd, nlLen int, complete bool, err error) {
 			}
 			return pos, 0, false, ErrBareQuote
 		case r.delimiter:
-			r.recordSpan(fieldStart, pos, closedAt == pos-1)
+			r.fieldSpans = append(r.fieldSpans, fieldSpan{fieldStart, pos, closedAt == pos-1})
 			pos++
 			fieldStart = pos
 			closedAt = -1
@@ -473,43 +460,31 @@ func (r *Reader) shiftScan(n int) {
 	}
 }
 
-// recordSpan adds the field buf[fieldStart:pos] to r.fieldSpans.
-func (r *Reader) recordSpan(fieldStart, pos int, closed bool) {
-	r.fieldSpans = append(r.fieldSpans, fieldSpan{start: fieldStart, end: pos, closed: closed})
-}
-
 // recordField adds the last field of a record and returns scan's complete
 // result. A blank line adds no field.
 func (r *Reader) recordField(recEnd, nlLen int, fieldStart, pos int, closed bool) (int, int, bool, error) {
 	if pos != fieldStart || len(r.fieldSpans) != 0 {
-		r.recordSpan(fieldStart, pos, closed)
+		r.fieldSpans = append(r.fieldSpans, fieldSpan{fieldStart, pos, closed})
 	}
 	return recEnd, nlLen, true, nil
 }
 
-// decode returns the values of the fields found by scan.
+// decode returns the values of the fields found by scan, decoding quoted
+// fields in place.
 func (r *Reader) decode() [][]byte {
 	r.fields = r.fields[:0]
-	for i := range r.fieldSpans {
-		s := &r.fieldSpans[i]
-		r.appendField(s.start, s.end, s.closed)
+	for _, span := range r.fieldSpans {
+		s := r.buf[span.start:span.end]
+		if len(s) > 0 && s[0] == '"' {
+			s = s[1:]
+			if span.closed {
+				s = s[:len(s)-1]
+			}
+			s = unescape(s, 0)
+		}
+		r.fields = append(r.fields, s)
 	}
 	return r.fields
-}
-
-// appendField appends the value of the field buf[fstart:fend] to r.fields,
-// decoding a quoted field in place. stripQuote reports whether the field ends
-// with a closing quote.
-func (r *Reader) appendField(fstart, fend int, stripQuote bool) {
-	s := r.buf[fstart:fend]
-	if len(s) > 0 && s[0] == '"' {
-		s = s[1:]
-		if stripQuote {
-			s = s[:len(s)-1]
-		}
-		s = unescape(s, 0)
-	}
-	r.fields = append(r.fields, s)
 }
 
 // fill moves the unprocessed bytes to the front of the buffer and reads more

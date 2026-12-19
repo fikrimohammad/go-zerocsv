@@ -126,6 +126,14 @@ func TestRecordAccessors(t *testing.T) {
 	if want := []string{"alpha", "beta", "gamma"}; !reflect.DeepEqual(rec.Strings(), want) {
 		t.Fatalf("Strings() = %q, want %q", rec.Strings(), want)
 	}
+	for _, i := range []int{-1, 3} {
+		if got := rec.String(i); got != "" {
+			t.Errorf("String(%d) = %q, want empty", i, got)
+		}
+		if got := rec.Bytes(i, []byte("old")); len(got) != 0 || cap(got) != 3 {
+			t.Errorf("Bytes(%d) = %q with capacity %d, want the empty dst", i, got, cap(got))
+		}
+	}
 }
 
 func TestRecordScanNilPointers(t *testing.T) {

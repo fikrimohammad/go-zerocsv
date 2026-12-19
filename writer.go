@@ -455,19 +455,6 @@ func (w *Writer) valuerText(v FieldValuer) (string, error) {
 	return bytesToString(text), nil
 }
 
-// checkFieldCount returns ErrFieldCount if n differs from the expected number
-// of fields. If that number is 0, it is set to n.
-func (w *Writer) checkFieldCount(n int) error {
-	if w.fieldsPerRecord > 0 {
-		if n != w.fieldsPerRecord {
-			return ErrFieldCount
-		}
-	} else if w.fieldsPerRecord == 0 {
-		w.fieldsPerRecord = n
-	}
-	return nil
-}
-
 // WriteAll writes each row of rows as a CSV record to the underlying writer,
 // flushes any buffered data, and returns the first error encountered, if any.
 func (w *Writer) WriteAll(rows [][]Column) error {

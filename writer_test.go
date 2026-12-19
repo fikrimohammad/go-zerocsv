@@ -615,106 +615,56 @@ func FuzzWriterConformance(f *testing.F) {
 	})
 }
 
-func TestWriteFieldsPerRecordExact(t *testing.T) {
-	var buf bytes.Buffer
-	w := NewWriter(&buf, WithFieldsPerRecord(2))
-	if err := w.Write(ColumnString("a"), ColumnString("b")); err != nil {
-		t.Fatalf("Write(0): %v", err)
+// TestWriteFieldsPerRecord checks the field count in every mode. A
+// mismatched record is still written, and no case reports an error through
+// Error.
+func TestWriteFieldsPerRecord(t *testing.T) {
+	type write struct {
+		fields []string // nil writes an empty record
+		err    error
 	}
-	if err := w.Write(ColumnString("c"), ColumnString("d")); err != nil {
-		t.Fatalf("Write(1): %v", err)
+	tests := []struct {
+		name   string
+		opts   []Option
+		writes []write
+		want   string
+	}{
+		{"exact", []Option{WithFieldsPerRecord(2)},
+			[]write{{[]string{"a", "b"}, nil}, {[]string{"c", "d"}, nil}}, "a,b\nc,d\n"},
+		{"mismatch continues", []Option{WithFieldsPerRecord(3)},
+			[]write{{[]string{"a", "b"}, ErrFieldCount}, {[]string{"x", "y", "z"}, nil}}, "a,b\nx,y,z\n"},
+		{"auto by default", nil,
+			[]write{{[]string{"a", "b", "c"}, nil}, {[]string{"1", "2"}, ErrFieldCount}}, "a,b,c\n1,2\n"},
+		{"auto with 0", []Option{WithFieldsPerRecord(0)},
+			[]write{{[]string{"a", "b", "c"}, nil}, {[]string{"1", "2"}, ErrFieldCount}}, "a,b,c\n1,2\n"},
+		{"disabled", []Option{WithFieldsPerRecord(-1)},
+			[]write{{[]string{"a", "b", "c"}, nil}, {[]string{"1"}, nil}, {[]string{"x", "y"}, nil}}, "a,b,c\n1\nx,y\n"},
+		{"empty record does not set the count", []Option{WithFieldsPerRecord(2)},
+			[]write{{nil, ErrEmptyRecord}, {[]string{"a", "b"}, nil}, {[]string{"x"}, ErrFieldCount}}, "a,b\nx\n"},
+		{"with CRLF and a delimiter", []Option{WithFieldsPerRecord(2), WithCRLF(), WithDelimiter(';')},
+			[]write{{[]string{"a", "b"}, nil}, {[]string{"c", "d;e", "f"}, ErrFieldCount}}, "a;b\r\nc;\"d;e\";f\r\n"},
 	}
-	if err := w.Flush(); err != nil {
-		t.Fatalf("Flush: %v", err)
-	}
-	if got, want := buf.String(), "a,b\nc,d\n"; got != want {
-		t.Fatalf("got %q, want %q", got, want)
-	}
-}
-
-func TestWriteFieldsPerRecordMismatch(t *testing.T) {
-	var buf bytes.Buffer
-	w := NewWriter(&buf, WithFieldsPerRecord(3))
-
-	// The mismatched record is still written, and writing continues.
-	if err := w.Write(ColumnString("a"), ColumnString("b")); !errors.Is(err, ErrFieldCount) {
-		t.Fatalf("Write(0) error = %v, want ErrFieldCount", err)
-	}
-	if err := w.Write(ColumnString("x"), ColumnString("y"), ColumnString("z")); err != nil {
-		t.Fatalf("Write(1): %v", err)
-	}
-	if err := w.Flush(); err != nil {
-		t.Fatalf("Flush: %v", err)
-	}
-	if got, want := buf.String(), "a,b\nx,y,z\n"; got != want {
-		t.Fatalf("got %q, want %q", got, want)
-	}
-	// Error() stays nil after ErrFieldCount.
-	if err := w.Error(); err != nil {
-		t.Fatalf("Error() = %v after ErrFieldCount, want nil", err)
-	}
-}
-
-func TestWriteFieldsPerRecordAutoDetect(t *testing.T) {
-	// The default (0) and an explicit WithFieldsPerRecord(0) both learn the
-	// field count from the first written record and enforce it from then on.
-	for _, opts := range [][]Option{nil, {WithFieldsPerRecord(0)}} {
+	for _, tt := range tests {
 		var buf bytes.Buffer
-		w := NewWriter(&buf, opts...)
-		if err := w.Write(ColumnString("a"), ColumnString("b"), ColumnString("c")); err != nil {
-			t.Fatalf("Write(0): %v", err)
-		}
-		if err := w.Write(ColumnString("1"), ColumnString("2")); !errors.Is(err, ErrFieldCount) {
-			t.Fatalf("Write(1) error = %v, want ErrFieldCount", err)
+		w := NewWriter(&buf, tt.opts...)
+		for i, wr := range tt.writes {
+			var cols []Column
+			for _, f := range wr.fields {
+				cols = append(cols, ColumnString(f))
+			}
+			if err := w.Write(cols...); !errors.Is(err, wr.err) || (wr.err == nil && err != nil) {
+				t.Fatalf("%s: Write(%d) error = %v, want %v", tt.name, i, err, wr.err)
+			}
+			if err := w.Error(); err != nil {
+				t.Fatalf("%s: Error() = %v after Write(%d), want nil", tt.name, err, i)
+			}
 		}
 		if err := w.Flush(); err != nil {
-			t.Fatalf("Flush: %v", err)
+			t.Fatalf("%s: Flush: %v", tt.name, err)
 		}
-		if got, want := buf.String(), "a,b,c\n1,2\n"; got != want {
-			t.Fatalf("got %q, want %q", got, want)
+		if got := buf.String(); got != tt.want {
+			t.Errorf("%s: got %q, want %q", tt.name, got, tt.want)
 		}
-	}
-}
-
-func TestWriteFieldsPerRecordDisabled(t *testing.T) {
-	var buf bytes.Buffer
-	w := NewWriter(&buf, WithFieldsPerRecord(-1))
-	if err := w.Write(ColumnString("a"), ColumnString("b"), ColumnString("c")); err != nil {
-		t.Fatalf("Write(0): %v", err)
-	}
-	if err := w.Write(ColumnString("1")); err != nil {
-		t.Fatalf("Write(1): %v", err)
-	}
-	if err := w.Write(ColumnString("x"), ColumnString("y")); err != nil {
-		t.Fatalf("Write(2): %v", err)
-	}
-	if err := w.Flush(); err != nil {
-		t.Fatalf("Flush: %v", err)
-	}
-	if got, want := buf.String(), "a,b,c\n1\nx,y\n"; got != want {
-		t.Fatalf("got %q, want %q", got, want)
-	}
-}
-
-func TestWriteFieldsPerRecordEmptyRecord(t *testing.T) {
-	var buf bytes.Buffer
-	w := NewWriter(&buf, WithFieldsPerRecord(2))
-
-	// An empty record is still ErrEmptyRecord, and does not set the count.
-	if err := w.Write(); err != ErrEmptyRecord {
-		t.Fatalf("Write() error = %v, want ErrEmptyRecord", err)
-	}
-	if err := w.Write(ColumnString("a"), ColumnString("b")); err != nil {
-		t.Fatalf("Write(1): %v", err)
-	}
-	if err := w.Write(ColumnString("x")); !errors.Is(err, ErrFieldCount) {
-		t.Fatalf("Write(2) error = %v, want ErrFieldCount", err)
-	}
-	if err := w.Flush(); err != nil {
-		t.Fatalf("Flush: %v", err)
-	}
-	if got, want := buf.String(), "a,b\nx\n"; got != want {
-		t.Fatalf("got %q, want %q", got, want)
 	}
 }
 
@@ -739,47 +689,21 @@ func TestWriteAllFieldsPerRecord(t *testing.T) {
 }
 
 func TestWriterFieldsPerRecordAccessor(t *testing.T) {
-	// Auto-detect: 0 before any record is written, then the learned count.
-	w := NewWriter(io.Discard)
-	if got := w.FieldsPerRecord(); got != 0 {
-		t.Fatalf("FieldsPerRecord() before write = %d, want 0", got)
+	tests := []struct {
+		opts          []Option
+		before, after int
+	}{
+		{nil, 0, 2}, // learned from the first record
+		{[]Option{WithFieldsPerRecord(5)}, 5, 5},
+		{[]Option{WithFieldsPerRecord(-1)}, -1, -1},
 	}
-	if err := w.Write(ColumnString("a"), ColumnString("b")); err != nil {
-		t.Fatalf("Write: %v", err)
-	}
-	if got := w.FieldsPerRecord(); got != 2 {
-		t.Fatalf("FieldsPerRecord() after write = %d, want 2", got)
-	}
-
-	// Explicit positive count is reported as configured.
-	w = NewWriter(io.Discard, WithFieldsPerRecord(5))
-	if got := w.FieldsPerRecord(); got != 5 {
-		t.Fatalf("FieldsPerRecord() = %d, want 5", got)
-	}
-
-	// Disabled mode stays negative.
-	w = NewWriter(io.Discard, WithFieldsPerRecord(-1))
-	if got := w.FieldsPerRecord(); got != -1 {
-		t.Fatalf("FieldsPerRecord() = %d, want -1", got)
-	}
-}
-
-func TestWriteFieldsPerRecordCombinedOptions(t *testing.T) {
-	var buf bytes.Buffer
-	w := NewWriter(&buf, WithFieldsPerRecord(2), WithCRLF(), WithDelimiter(';'))
-
-	if err := w.Write(ColumnString("a"), ColumnString("b")); err != nil {
-		t.Fatalf("Write(0): %v", err)
-	}
-	if err := w.Write(ColumnString("c"), ColumnString("d;e"), ColumnString("f")); !errors.Is(err, ErrFieldCount) {
-		t.Fatalf("Write(1) error = %v, want ErrFieldCount", err)
-	}
-	if err := w.Flush(); err != nil {
-		t.Fatalf("Flush: %v", err)
-	}
-	// CRLF endings, ';' delimiter, and the mismatched record still written.
-	if got, want := buf.String(), "a;b\r\nc;\"d;e\";f\r\n"; got != want {
-		t.Fatalf("got %q, want %q", got, want)
+	for _, tt := range tests {
+		w := NewWriter(io.Discard, tt.opts...)
+		before := w.FieldsPerRecord()
+		_ = w.Write(ColumnString("a"), ColumnString("b"))
+		if after := w.FieldsPerRecord(); before != tt.before || after != tt.after {
+			t.Errorf("%v: FieldsPerRecord() = %d before and %d after the write, want %d and %d", tt.opts, before, after, tt.before, tt.after)
+		}
 	}
 }
 

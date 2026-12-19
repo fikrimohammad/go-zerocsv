@@ -126,6 +126,19 @@ func WithMaxBufferSize(n int) Option {
 	}
 }
 
+// checkFieldCount returns ErrFieldCount if n differs from the expected number
+// of fields. If that number is 0, it is set to n.
+func (o *options) checkFieldCount(n int) error {
+	if o.fieldsPerRecord > 0 {
+		if n != o.fieldsPerRecord {
+			return ErrFieldCount
+		}
+	} else if o.fieldsPerRecord == 0 {
+		o.fieldsPerRecord = n
+	}
+	return nil
+}
+
 // validDelim reports whether c can be used as a delimiter. Bytes above 0x7f
 // are rejected because they are part of multi-byte UTF-8 characters.
 func validDelim(c byte) bool {
