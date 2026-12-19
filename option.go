@@ -18,6 +18,8 @@ type Option func(*options)
 // fields that do not apply to it.
 type options struct {
 	delimiter       byte
+	comment         byte
+	trimSpace       bool
 	useCRLF         bool
 	lazyQuotes      bool
 	fieldsPerRecord int
@@ -75,10 +77,31 @@ func WithDelimiter(d byte) Option {
 	}
 }
 
-// WithCRLF makes the Writer end each record with "\r\n" instead of "\n".
-// Line breaks inside fields are written unchanged. This differs from
-// encoding/csv, which rewrites "\n" inside a field as "\r\n" and deletes a
-// lone "\r".
+// WithComment makes the Reader skip every line that starts with c, as
+// encoding/csv does with Comment. A c after leading space, or inside a quoted
+// field, is part of the field. Skipped lines count towards line numbers and
+// the input offset, and are not rows. c must be a single ASCII byte other than
+// the delimiter, NUL, '"', '\r' and '\n': any other value marks the Reader as
+// failed with ErrInvalidDelim. A c of 0 means no comment character.
+func WithComment(c byte) Option {
+	return func(o *options) {
+		o.comment = c
+	}
+}
+
+// WithTrimLeadingSpace makes the Reader ignore Unicode white space at the
+// start of each field, as encoding/csv does with TrimLeadingSpace. This
+// includes a delimiter that is white space, such as '\t'. A field that starts
+// with '"' after the white space is a quoted field.
+func WithTrimLeadingSpace() Option {
+	return func(o *options) {
+		o.trimSpace = true
+	}
+}
+
+// WithCRLF makes the Writer end each record with "\r\n" instead of "\n". As
+// with encoding/csv's UseCRLF, each "\n" inside a field is written as "\r\n"
+// and each "\r" inside a field is dropped.
 func WithCRLF() Option {
 	return func(o *options) {
 		o.useCRLF = true
@@ -124,6 +147,19 @@ func WithMaxBufferSize(n int) Option {
 	return func(o *options) {
 		o.maxBuf = n
 	}
+}
+
+// checkFieldCount returns ErrFieldCount if n differs from the expected number
+// of fields. If that number is 0, it is set to n.
+func (o *options) checkFieldCount(n int) error {
+	if o.fieldsPerRecord > 0 {
+		if n != o.fieldsPerRecord {
+			return ErrFieldCount
+		}
+	} else if o.fieldsPerRecord == 0 {
+		o.fieldsPerRecord = n
+	}
+	return nil
 }
 
 // validDelim reports whether c can be used as a delimiter. Bytes above 0x7f

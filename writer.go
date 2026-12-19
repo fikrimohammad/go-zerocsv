@@ -86,6 +86,7 @@ type Writer struct {
 	buf        []byte     // complete records not yet passed to out, and the record being built
 	start      int        // index in buf of the record that Write builds
 	valuerBuf  []byte     // reused for the text of each FieldValuer column
+	quoted     bool       // Write has quoted a field in b since the last crlfFields
 }
 
 // NewWriter returns a Writer that writes CSV records to w, applying opts. If w
@@ -212,6 +213,7 @@ func (w *Writer) Write(cols ...Column) error {
 		}
 		if fieldNeedsQuotes(text, w.delimiter) {
 			b = appendQuoted(b, text)
+			w.quoted = true
 		} else {
 			b = append(b, text...)
 		}
@@ -222,6 +224,14 @@ func (w *Writer) Write(cols ...Column) error {
 		}
 	}
 	if w.useCRLF {
+		if w.quoted {
+			if b = w.crlfFields(b); w.err == nil && cap(b)-len(b) < 2 {
+				b = w.makeRoom(b, 2, nil)
+			}
+			if w.err != nil {
+				return w.err
+			}
+		}
 		b = append(b, '\r')
 	}
 	b = append(b, '\n')
@@ -249,10 +259,16 @@ func (w *Writer) Write(cols ...Column) error {
 // in b, for which b may not have room, and returns the new b. rest holds the
 // columns after it.
 func (w *Writer) addLarge(b []byte, text string, delim bool, rest []Column) []byte {
+	if b = w.crlfFields(b); w.err != nil {
+		return b
+	}
 	quoted := fieldNeedsQuotes(text, w.delimiter)
 	size := len(text)
 	if quoted {
 		size += 2 + strings.Count(text, `"`)
+		if w.useCRLF {
+			size += strings.Count(text, "\n") - strings.Count(text, "\r")
+		}
 	}
 	n := size
 	if delim {
@@ -275,6 +291,7 @@ func (w *Writer) addLarge(b []byte, text string, delim bool, rest []Column) []by
 		b = w.streamField(b, text, quoted)
 	case quoted:
 		b = appendQuoted(b, text)
+		w.quoted = true
 	default:
 		b = append(b, text...)
 	}
@@ -290,10 +307,19 @@ func (w *Writer) addLarge(b []byte, text string, delim bool, rest []Column) []by
 // whole: the complete records before it are written out, and the buffer
 // grows if the record still does not fit.
 func (w *Writer) makeRoom(b []byte, n int, rest []Column) []byte {
+	if b = w.crlfFields(b); w.err != nil {
+		return b
+	}
 	if w.canStream(rest) {
 		w.start = 0
 		return w.emit(b)
 	}
+	return w.reserve(b, n)
+}
+
+// reserve writes out the complete records in b and grows b, if it can, to
+// have room for n more bytes.
+func (w *Writer) reserve(b []byte, n int) []byte {
 	if w.start > 0 {
 		if w.err = w.writeBytes(b[:w.start]); w.err != nil {
 			return b
@@ -366,18 +392,30 @@ func (w *Writer) streamField(b []byte, text string, quoted bool) []byte {
 			}
 			free = 2 // the buffer is smaller than two bytes and grows
 		}
-		// One byte stays free for the second quote of an escaped pair.
+		// One byte stays free for the second byte of `""` or "\r\n".
 		part := text
 		if len(part) > free-1 {
 			part = part[:free-1]
 		}
-		if i := strings.IndexByte(part, '"'); i >= 0 {
-			part = part[:i+1]
-			b = append(append(b, part...), '"')
+		var i int
+		if w.useCRLF {
+			i = strings.IndexAny(part, "\"\r\n")
 		} else {
-			b = append(b, part...)
+			i = strings.IndexByte(part, '"')
 		}
-		text = text[len(part):]
+		if i < 0 {
+			b = append(b, part...)
+			text = text[len(part):]
+			continue
+		}
+		b = append(b, part[:i]...)
+		switch part[i] {
+		case '"':
+			b = append(b, `""`...)
+		case '\n':
+			b = append(b, "\r\n"...)
+		}
+		text = text[i+1:]
 	}
 	if w.err == nil && cap(b) == len(b) {
 		b = w.emit(b)
@@ -455,19 +493,6 @@ func (w *Writer) valuerText(v FieldValuer) (string, error) {
 	return bytesToString(text), nil
 }
 
-// checkFieldCount returns ErrFieldCount if n differs from the expected number
-// of fields. If that number is 0, it is set to n.
-func (w *Writer) checkFieldCount(n int) error {
-	if w.fieldsPerRecord > 0 {
-		if n != w.fieldsPerRecord {
-			return ErrFieldCount
-		}
-	} else if w.fieldsPerRecord == 0 {
-		w.fieldsPerRecord = n
-	}
-	return nil
-}
-
 // WriteAll writes each row of rows as a CSV record to the underlying writer,
 // flushes any buffered data, and returns the first error encountered, if any.
 func (w *Writer) WriteAll(rows [][]Column) error {
@@ -537,6 +562,51 @@ func (w *Writer) appendTyped(b []byte, c *Column) []byte {
 func le32(s string) uint32 {
 	_ = s[3]
 	return uint32(s[0]) | uint32(s[1])<<8 | uint32(s[2])<<16 | uint32(s[3])<<24
+}
+
+// crlfFields drops each '\r' in the record that starts at b[w.start] and writes
+// each '\n' in it as "\r\n", as encoding/csv does in CRLF mode, if CRLF mode is
+// on and w.quoted is true. The record has no terminator yet, so every '\r' and
+// '\n' in it is in a quoted field. Text converted before is unchanged.
+func (w *Writer) crlfFields(b []byte) []byte {
+	if !w.useCRLF || !w.quoted {
+		return b
+	}
+	w.quoted = false
+	if bytes.IndexByte(b[w.start:], '\r') >= 0 {
+		k := w.start
+		for _, c := range b[w.start:] {
+			if c != '\r' {
+				b[k] = c
+				k++
+			}
+		}
+		b = b[:k]
+	}
+	n := bytes.Count(b[w.start:], []byte{'\n'})
+	if n == 0 {
+		return b
+	}
+	if cap(b)-len(b) < n {
+		if b = w.reserve(b, n); w.err != nil {
+			return b
+		}
+		if cap(b)-len(b) < n {
+			w.err = ErrRecordTooLarge
+			return b
+		}
+	}
+	// Each segment from a '\n' to the end moves right by the number of
+	// '\n' before it, after a '\r'.
+	i, j := len(b), len(b)+n
+	b = b[:j]
+	for ; n > 0; n-- {
+		k := w.start + bytes.LastIndexByte(b[w.start:i], '\n')
+		j -= copy(b[j-(i-k):j], b[k:i]) + 1
+		b[j] = '\r'
+		i = k
+	}
+	return b
 }
 
 // appendQuoted appends field to b in quotes, doubling each quote in it.

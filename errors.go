@@ -1,6 +1,9 @@
 package zerocsv
 
-import "errors"
+import (
+	"encoding/csv"
+	"errors"
+)
 
 // Sentinel errors returned by Reader, Writer, and Record operations.
 var (
@@ -17,18 +20,24 @@ var (
 	ErrRecordTooLarge = errors.New("zerocsv: record larger than the maximum buffer size")
 
 	// ErrBareQuote is returned when a bare '"' appears in a non-quoted field.
-	// It is non-fatal, like encoding/csv: reading can continue with the next line.
-	ErrBareQuote = errors.New("bare \" in non-quoted field")
+	// It is the value of encoding/csv. The Reader returns it inside a
+	// *csv.ParseError. It is non-fatal, like encoding/csv: reading can
+	// continue with the next line.
+	ErrBareQuote = csv.ErrBareQuote
 
 	// ErrQuote is returned for an extraneous or missing '"' in a quoted field.
-	// It is non-fatal, like encoding/csv: reading can continue with the next line.
-	ErrQuote = errors.New("extraneous or missing \" in quoted-field")
+	// It is the value of encoding/csv. The Reader returns it inside a
+	// *csv.ParseError. It is non-fatal, like encoding/csv: reading can
+	// continue with the next line.
+	ErrQuote = csv.ErrQuote
 
 	// ErrFieldCount is returned by Read or Write when a record's field count does
 	// not match the expected number of fields (see WithFieldsPerRecord). It is
-	// non-fatal, like encoding/csv: the record is still returned or written and
-	// reading or writing can continue.
-	ErrFieldCount = errors.New("wrong number of fields")
+	// the value of encoding/csv. The Reader returns it inside a
+	// *csv.ParseError; the Writer returns it as it is. It is non-fatal, like
+	// encoding/csv: the record is still returned or written and reading or
+	// writing can continue.
+	ErrFieldCount = csv.ErrFieldCount
 
 	// ErrNilDestination is returned by Record.Scan when a destination is nil.
 	ErrNilDestination = errors.New("cannot scan into nil destination")

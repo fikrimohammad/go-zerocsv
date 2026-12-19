@@ -23,9 +23,8 @@ The Writer takes typed columns, such as `ColumnInt(42)` or
 **Use go-zerocsv when** you read or write many records, for example large
 imports or exports, and memory use or garbage collection matters.
 
-**Use `encoding/csv` when** you need a feature go-zerocsv doesn't have:
-comment lines, trimming leading spaces, error positions (line and column), or
-writing `\r\n` inside fields. See
+**Use `encoding/csv` when** you need a delimiter or comment character longer
+than one byte, such as `'§'`. See
 [Differences from `encoding/csv`](#differences-from-encodingcsv).
 
 ## Contents
@@ -301,8 +300,14 @@ usually doesn't allocate.
 When you can't continue, every later call returns the same error. `Error()` on
 the Reader or Writer returns the first error that stopped it, or nil. On the
 Reader, it also returns a bad-quote error after reading has continued past it. Compare errors with `errors.Is`, for example
-`errors.Is(err, zerocsv.ErrFieldCount)`. They are this package's own values, so
-they don't match `encoding/csv`'s errors.
+`errors.Is(err, zerocsv.ErrFieldCount)`. `ErrBareQuote`, `ErrQuote` and
+`ErrFieldCount` are the same values as in `encoding/csv`, so
+`errors.Is(err, csv.ErrFieldCount)` matches too.
+
+`Read` returns these three errors in a `*csv.ParseError`, with the same line
+and column as `encoding/csv`. Get it with `errors.As`. The Reader reuses it, so,
+like the record, it is valid until the next call; copy the values you need.
+The errors that `ReadAll` and `Error()` return stay valid.
 
 A quote error doesn't come with a record. A misplaced quote can hide where a
 row really ends, so if partial data is not acceptable, stop at the first
@@ -312,6 +317,7 @@ error. If you skip bad rows instead, handle the errors like this:
 package main
 
 import (
+	"encoding/csv"
 	"errors"
 	"fmt"
 	"io"
@@ -331,7 +337,10 @@ func main() {
 		case err == io.EOF:
 			return
 		case errors.Is(err, zerocsv.ErrBareQuote), errors.Is(err, zerocsv.ErrQuote):
-			fmt.Println("skipped a row:", err)
+			var pe *csv.ParseError
+			if errors.As(err, &pe) {
+				fmt.Printf("skipped line %d: %v\n", pe.StartLine, pe.Err)
+			}
 			continue
 		case errors.Is(err, zerocsv.ErrFieldCount):
 			fmt.Println("wrong number of fields:", rec.Strings())
@@ -349,7 +358,7 @@ Output:
 ```text
 row: [id name]
 row: [1 Alice]
-skipped a row: bare " in non-quoted field
+skipped line 3: bare " in non-quoted-field
 wrong number of fields: [3 Carol extra]
 row: [4 Dave]
 ```
@@ -514,13 +523,18 @@ it applies to.
 | `WithDelimiter(d byte)` | Reader, Writer | `','` | Field delimiter, for example `'\t'` or `';'`. Must be a single ASCII byte other than NUL, `"`, `\r` and `\n`; any other value makes every call return `ErrInvalidDelim` |
 | `WithFieldsPerRecord(n int)` | Reader, Writer | `0` | `n > 0`: every record must have `n` fields. `0`: every record must have as many fields as the first. `n < 0`: no check. A mismatch returns `ErrFieldCount` |
 | `WithLazyQuotes()` | Reader | Off | A bare `"` in an unquoted field, or a `"` that isn't doubled in a quoted field, is read as text instead of returning `ErrBareQuote` or `ErrQuote` |
-| `WithCRLF()` | Writer | Off | Ends each record with `\r\n` instead of `\n`. Line breaks inside fields are written unchanged |
+| `WithComment(c byte)` | Reader | None | Skips lines that start with `c`, as `Comment` in `encoding/csv`. A `c` after leading space or inside a quoted field is part of the field. `c` must be a single ASCII byte other than the delimiter, NUL, `"`, `\r` and `\n`; any other value makes every call return `ErrInvalidDelim` |
+| `WithTrimLeadingSpace()` | Reader | Off | Ignores Unicode white space at the start of each field, as `TrimLeadingSpace` in `encoding/csv`, including a delimiter that is white space, such as `'\t'` |
+| `WithCRLF()` | Writer | Off | Ends each record with `\r\n` instead of `\n`. As with `encoding/csv`'s `UseCRLF`, a `\n` inside a field is written as `\r\n` and a `\r` inside a field is dropped |
 | `WithBufferSize(n int)` | Reader, Writer | `4096` | Initial buffer size in bytes. The Reader's buffer grows for larger records; the Writer's grows or writes a larger record in parts, see [Memory use](#memory-use) |
 | `WithMaxBufferSize(n int)` | Reader, Writer | No limit | Maximum record size in bytes. A larger record returns `ErrRecordTooLarge`. The Reader's buffer never grows beyond `n`; the Writer can briefly use more while it adds the field that exceeds it |
 
 `FieldsPerRecord()` on the Reader or Writer returns the expected number of
 fields. With the default it is `0` until the first record, then that record's
-field count.
+field count. As in `encoding/csv`, `InputOffset()` on the Reader returns the
+number of input bytes read up to the end of the last record, and
+`FieldPos(i)` returns the line and column on which field `i` of the last record
+starts.
 
 ## Differences from `encoding/csv`
 
@@ -531,30 +545,25 @@ both libraries on random input. These are the differences:
 | | `encoding/csv` | go-zerocsv |
 |---|---|---|
 | Record from `Read` | A new `[]string`, or a reused one with `ReuseRecord` | A `Record` that is valid until the next `Read` |
-| Error position | `*csv.ParseError` with line and column | The plain error value, such as `ErrBareQuote`, without a position |
+| `*csv.ParseError` from `Read` | A new value for each error | One value, reused by the next call |
 | `ReadAll` on error | Returns no records | Returns the records read before the error |
 | A bad quote in the first row, with the default field count | Expects as many fields as came before the quote | The row doesn't set the field count; the next good row does |
-| Line breaks in fields with CRLF output | `UseCRLF` writes `\n` inside a field as `\r\n` and drops a lone `\r` | `WithCRLF` writes fields unchanged |
 | Values to write | `[]string` | Typed `Column` values, formatted by the Writer |
 
-`encoding/csv` features that go-zerocsv doesn't have:
-
-- `Comment`: lines starting with a comment character
-- `TrimLeadingSpace`
-- `FieldPos` and `InputOffset`
-- Delimiters longer than one byte, such as `'§'`. go-zerocsv supports only
-  single-byte delimiters, such as `,`, `;`, tab and `|`.
+go-zerocsv doesn't support delimiters and comment characters longer than one
+byte, such as `'§'`. It supports single-byte delimiters, such as `,`, `;`, tab
+and `|`.
 
 `Reader` and `Writer` are not safe for concurrent use, the same as in
 `encoding/csv`. Use one per goroutine.
 
 ## Performance
 
-The `benchmark` folder compares go-zerocsv with `encoding/csv` on 62 cases:
-32 for reading and 30 for writing. Each case processes the same CSV text with
+The `benchmark` folder compares go-zerocsv with `encoding/csv` on 67 cases:
+36 for reading and 31 for writing. Each case processes the same CSV text with
 both libraries, for example a realistic export, fields of 1 byte to 1 MB, quoted
-fields, escaped quotes, line breaks inside fields, bad rows, `ReadAll`, and
-typed values. Every case runs 10 rounds, alternating the two libraries, and the
+fields, escaped quotes, line breaks inside fields, bad rows, comment lines,
+leading space, CRLF, field positions, `ReadAll`, and typed values. Every case runs 10 rounds, alternating the two libraries, and the
 table shows the median.
 
 Run it yourself:
@@ -564,51 +573,59 @@ go test ./benchmark -run 'TestCompare$' -compare 10 -benchtime 200ms -timeout 0 
 ```
 
 The results below come from three machines: a desktop with an AMD Ryzen 5
-8400F (Go 1.26.5), and the GitHub Actions runners for amd64 (AMD EPYC 9V74, Go
+8400F (Go 1.26.5), and the GitHub Actions runners for amd64 (Intel Xeon 6975P-C, Go
 1.26.11) and arm64 (Neoverse-N2, Go 1.26.12). The runners run the same command
 in the [Benchmark workflow](.github/workflows/benchmark.yml).
 
 ### Speed
 
 A ratio is go-zerocsv's throughput divided by `encoding/csv`'s, so 2.00x means
-twice as fast. **go-zerocsv is faster in all 62 cases on all three machines.**
+twice as fast. **go-zerocsv is faster in all 67 cases on all three machines.**
 This table shows a selection, including the closest cases:
 
-| Case | AMD Ryzen 5 8400F (desktop) | AMD EPYC 9V74 (GitHub amd64) | Neoverse-N2 (GitHub arm64) |
+| Case | AMD Ryzen 5 8400F (desktop) | Intel Xeon 6975P-C (GitHub amd64) | Neoverse-N2 (GitHub arm64) |
 |---|---:|---:|---:|
-| `read/realistic` | 2.21x | 2.05x | 2.44x |
-| `read/1B_fields` | 3.78x | 3.69x | 4.42x |
-| `read/40B_fields` | 1.21x | 1.07x | 1.47x |
-| `read/1KB_fields` | 2.33x | 2.86x | 2.58x |
-| `read/1MB_fields` | 1.62x | 1.71x | 1.79x |
-| `read/quoted_20B` | 1.43x | 1.23x | 1.39x |
-| `read/escaped_quotes` | 1.51x | 1.37x | 1.66x |
-| `read/crlf` | 2.44x | 2.29x | 2.74x |
-| `read/two_line_file` | 4.47x | 5.13x | 5.33x |
-| `read/ReadAll` | 1.19x | 1.18x | 1.42x |
-| `read/typed_values` | 1.23x | 1.21x | 1.47x |
-| `write/realistic` | 2.11x | 2.11x | 2.20x |
-| `write/1B_fields` | 2.18x | 2.52x | 1.57x |
-| `write/40B_fields` | 1.89x | 1.89x | 1.84x |
-| `write/1KB_fields` | 2.00x | 2.01x | 1.77x |
-| `write/1MB_fields` | 1.99x | 2.00x | 1.80x |
-| `write/quoted_20B` | 2.68x | 2.71x | 2.67x |
-| `write/escaped_quotes` | 2.91x | 2.81x | 2.39x |
-| `write/two_line_file` | 9.42x | 11.15x | 16.06x |
-| `write/realistic_bufio` | 1.96x | 1.97x | 2.04x |
-| `write/one_column_3B_bufio` | 1.04x | 1.11x | 1.07x |
-| `write/typed_values` | 1.38x | 1.40x | 1.47x |
+| `read/realistic` | 2.21x | 2.17x | 2.55x |
+| `read/1B_fields` | 3.74x | 3.95x | 4.60x |
+| `read/40B_fields` | 1.21x | 1.20x | 1.51x |
+| `read/1KB_fields` | 2.38x | 3.08x | 2.69x |
+| `read/1MB_fields` | 1.64x | 1.34x | 1.81x |
+| `read/quoted_20B` | 1.79x | 1.63x | 2.13x |
+| `read/escaped_quotes` | 1.81x | 1.38x | 2.23x |
+| `read/crlf` | 2.46x | 2.50x | 2.89x |
+| `read/two_line_file` | 4.62x | 7.01x | 5.67x |
+| `read/ReadAll` | 1.20x | 1.25x | 1.46x |
+| `read/typed_values` | 1.23x | 1.36x | 1.45x |
+| `write/realistic` | 2.08x | 2.46x | 2.15x |
+| `write/1B_fields` | 2.12x | 1.90x | 1.95x |
+| `write/40B_fields` | 1.85x | 2.66x | 1.83x |
+| `write/1KB_fields` | 2.00x | 2.39x | 1.78x |
+| `write/1MB_fields` | 2.00x | 2.48x | 1.81x |
+| `write/quoted_20B` | 2.65x | 2.57x | 2.63x |
+| `write/escaped_quotes` | 2.91x | 2.79x | 2.38x |
+| `write/two_line_file` | 9.52x | 16.71x | 16.95x |
+| `write/realistic_bufio` | 1.92x | 2.29x | 2.00x |
+| `write/one_column_3B_bufio` | 1.17x | 1.12x | 1.06x |
+| `write/typed_values` | 1.35x | 1.48x | 1.47x |
+| `read/comments` | 1.45x | 1.40x | 1.36x |
+| `read/trim_space` | 1.73x | 1.60x | 1.64x |
+| `read/crlf_line_breaks` | 1.43x | 1.38x | 1.79x |
+| `read/field_positions` | 1.16x | 1.23x | 1.35x |
+| `write/crlf_line_breaks` | 1.97x | 1.71x | 1.88x |
 
 The closest cases are:
 
-- `write/one_column_3B_bufio` (1.04x to 1.11x): records of one 3-byte field,
+- `write/one_column_3B_bufio` (1.06x to 1.17x): records of one 3-byte field,
   written to a `*bufio.Writer`. Both libraries pass every record to the
   `*bufio.Writer` right away, and that call is a large part of the work for
   such short records.
-- `read/40B_fields` (1.07x to 1.47x): short plain fields, where `encoding/csv`
+- `read/40B_fields` (1.20x to 1.51x): short plain fields, where `encoding/csv`
   is already fast.
+- `read/field_positions` (1.16x to 1.35x): `FieldPos` for every field.
+  `encoding/csv` stores the position of each field while it reads, and
+  go-zerocsv computes it when asked.
 
-`read/two_line_file` (4.5x to 5.3x) and `write/two_line_file` (9x to 16x) read
+`read/two_line_file` (4.6x to 7.0x) and `write/two_line_file` (9.5x to 17x) read
 and write a file of two lines with a new Reader or Writer each time.
 `encoding/csv` allocates a 4 KB buffer for every Reader and Writer, while
 go-zerocsv takes its buffer from a pool.
@@ -623,12 +640,12 @@ allocates no more often and no more memory than `encoding/csv`.** A selection:
 | Case | `encoding/csv` allocations | go-zerocsv allocations | `encoding/csv` KB | go-zerocsv KB |
 |---|---:|---:|---:|---:|
 | `read/realistic` | 2,719 | 2 | 258.2 | 0.1 |
-| `read/1MB_fields` | 40 | 14 | 30,226.8 | 8,186.3 |
+| `read/1MB_fields` | 40 | 14 | 30,226.8 | 8,186.2 |
 | `read/crlf` | 2,900 | 2 | 230.3 | 0.1 |
-| `read/ReadAll` | 5,029 | 23 | 785.5 | 696.8 |
+| `read/ReadAll` | 5,029 | 24 | 785.5 | 696.9 |
 | `read/typed_values` | 7,015 | 5 | 223.4 | 0.1 |
 | `write/realistic` | 1 | 0 | 4.0 | 0.0 |
-| `write/1MB_fields` | 1 | 0 | 4.0 | 0.1 |
+| `write/1MB_fields` | 1 | 0 | 4.0 | 0.0 |
 | `write/realistic_bufio` | 0 | 0 | 0.0 | 0.0 |
 | `write/typed_values` | 21,003 | 1 | 168.1 | 0.2 |
 
@@ -645,212 +662,227 @@ the input; it stores records in shared blocks instead of a slice for each
 record.
 
 <details>
-<summary>All 62 cases: AMD Ryzen 5 8400F (desktop)</summary>
+<summary>All 67 cases: AMD Ryzen 5 8400F (desktop)</summary>
 
 | Case | `encoding/csv` MB/s | go-zerocsv MB/s | Ratio | `encoding/csv` allocations | go-zerocsv allocations | `encoding/csv` KB | go-zerocsv KB |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| `read/realistic` | 754 | 1,666 | 2.21x | 2,719 | 2 | 258.2 | 0.1 |
-| `read/empty_fields` | 94 | 328 | 3.51x | 14 | 2 | 5.0 | 0.1 |
-| `read/1B_fields` | 158 | 598 | 3.78x | 13,124 | 2 | 209.9 | 0.1 |
-| `read/4B_fields` | 380 | 1,107 | 2.91x | 5,261 | 2 | 250.9 | 0.1 |
-| `read/8B_fields` | 635 | 1,510 | 2.38x | 2,932 | 2 | 232.8 | 0.1 |
-| `read/20B_fields` | 1,205 | 2,085 | 1.73x | 1,268 | 2 | 259.5 | 0.1 |
-| `read/40B_fields` | 1,840 | 2,234 | 1.21x | 659 | 2 | 266.4 | 0.1 |
-| `read/100B_fields` | 3,199 | 7,318 | 2.29x | 279 | 2 | 267.7 | 0.1 |
-| `read/300B_fields` | 5,134 | 12,045 | 2.35x | 107 | 2 | 277.1 | 0.1 |
-| `read/1KB_fields` | 5,910 | 13,767 | 2.33x | 49 | 4 | 327.5 | 24.1 |
-| `read/10KB_fields` | 4,937 | 10,220 | 2.07x | 28 | 6 | 570.1 | 120.4 |
-| `read/64KB_fields` | 4,744 | 9,426 | 1.99x | 35 | 10 | 3,874.9 | 1,017.5 |
-| `read/1MB_fields` | 3,308 | 5,368 | 1.62x | 40 | 14 | 30,226.8 | 8,186.3 |
-| `read/quoted_1B` | 299 | 409 | 1.37x | 6,570 | 2 | 107.5 | 0.1 |
-| `read/quoted_3B` | 422 | 606 | 1.44x | 4,387 | 2 | 141.6 | 0.1 |
-| `read/quoted_20B` | 1,201 | 1,714 | 1.43x | 1,210 | 2 | 228.9 | 0.1 |
-| `read/quoted_300B` | 4,980 | 7,763 | 1.56x | 106 | 2 | 274.1 | 0.1 |
-| `read/quoted_64KB` | 4,403 | 6,595 | 1.50x | 35 | 10 | 3,874.9 | 1,017.6 |
-| `read/one_column_3B` | 134 | 366 | 2.74x | 65,544 | 2 | 209.0 | 0.1 |
-| `read/one_column_40B` | 975 | 1,660 | 1.70x | 6,401 | 2 | 303.9 | 0.1 |
-| `read/500_columns` | 500 | 1,107 | 2.21x | 123 | 2 | 275.4 | 0.1 |
-| `read/crlf` | 630 | 1,539 | 2.44x | 2,900 | 2 | 230.3 | 0.1 |
-| `read/line_breaks` | 718 | 2,048 | 2.85x | 1,709 | 2 | 243.0 | 0.1 |
-| `read/escaped_quotes` | 689 | 1,043 | 1.51x | 1,160 | 2 | 219.3 | 0.1 |
-| `read/only_quotes` | 261 | 407 | 1.56x | 1,237 | 2 | 138.2 | 0.1 |
-| `read/json` | 479 | 976 | 2.04x | 2,663 | 2 | 211.5 | 0.1 |
-| `read/two_line_file` | 17 | 75 | 4.47x | 11 | 2 | 4.3 | 0.1 |
-| `read/lazy_quotes` | 649 | 1,296 | 2.00x | 3,296 | 3 | 261.3 | 0.1 |
-| `read/bad_rows` | 185 | 409 | 2.22x | 27,608 | 2 | 759.0 | 0.1 |
-| `read/blank_lines` | 129 | 253 | 1.96x | 32,780 | 2 | 106.8 | 0.1 |
-| `read/ReadAll` | 530 | 631 | 1.19x | 5,029 | 23 | 785.5 | 696.8 |
-| `read/typed_values` | 300 | 369 | 1.23x | 7,015 | 5 | 223.4 | 0.1 |
-| `write/realistic` | 755 | 1,593 | 2.11x | 1 | 0 | 4.0 | 0.0 |
-| `write/empty_fields` | 145 | 179 | 1.24x | 1 | 0 | 4.0 | 0.0 |
-| `write/1B_fields` | 213 | 463 | 2.18x | 1 | 0 | 4.0 | 0.0 |
-| `write/4B_fields` | 480 | 922 | 1.92x | 1 | 0 | 4.0 | 0.0 |
-| `write/8B_fields` | 727 | 1,291 | 1.78x | 1 | 0 | 4.0 | 0.0 |
-| `write/20B_fields` | 1,088 | 1,815 | 1.67x | 1 | 0 | 4.0 | 0.0 |
-| `write/40B_fields` | 1,333 | 2,518 | 1.89x | 1 | 0 | 4.0 | 0.0 |
-| `write/100B_fields` | 1,562 | 2,914 | 1.87x | 1 | 0 | 4.0 | 0.0 |
-| `write/300B_fields` | 1,636 | 3,260 | 1.99x | 1 | 0 | 4.0 | 0.0 |
-| `write/1KB_fields` | 1,743 | 3,483 | 2.00x | 1 | 0 | 4.0 | 0.0 |
-| `write/10KB_fields` | 1,818 | 3,651 | 2.01x | 1 | 0 | 4.0 | 0.0 |
-| `write/64KB_fields` | 1,843 | 3,709 | 2.01x | 1 | 0 | 4.0 | 0.0 |
-| `write/1MB_fields` | 1,843 | 3,670 | 1.99x | 1 | 0 | 4.0 | 0.1 |
-| `write/quoted_1B` | 262 | 405 | 1.54x | 1 | 0 | 4.0 | 0.0 |
-| `write/quoted_3B` | 274 | 582 | 2.13x | 1 | 0 | 4.0 | 0.0 |
-| `write/quoted_20B` | 776 | 2,078 | 2.68x | 1 | 0 | 4.0 | 0.0 |
-| `write/quoted_300B` | 1,896 | 17,926 | 9.45x | 1 | 0 | 4.0 | 0.0 |
-| `write/quoted_64KB` | 2,291 | 30,314 | 13.23x | 1 | 0 | 4.0 | 0.0 |
-| `write/one_column_3B` | 375 | 551 | 1.47x | 1 | 0 | 4.0 | 0.0 |
-| `write/one_column_40B` | 1,311 | 2,176 | 1.66x | 1 | 0 | 4.0 | 0.0 |
-| `write/500_columns` | 554 | 1,169 | 2.11x | 1 | 0 | 4.0 | 0.0 |
-| `write/crlf` | 726 | 1,315 | 1.81x | 1 | 0 | 4.0 | 0.0 |
-| `write/line_breaks` | 576 | 2,365 | 4.10x | 1 | 0 | 4.0 | 0.0 |
-| `write/escaped_quotes` | 367 | 1,067 | 2.91x | 1 | 0 | 4.0 | 0.0 |
-| `write/only_quotes` | 172 | 407 | 2.36x | 1 | 0 | 4.0 | 0.0 |
-| `write/json` | 398 | 964 | 2.42x | 1 | 0 | 4.0 | 0.0 |
-| `write/two_line_file` | 26 | 245 | 9.42x | 1 | 0 | 4.0 | 0.0 |
-| `write/realistic_bufio` | 767 | 1,503 | 1.96x | 0 | 0 | 0.0 | 0.0 |
-| `write/one_column_3B_bufio` | 379 | 394 | 1.04x | 0 | 0 | 0.0 | 0.0 |
-| `write/typed_values` | 287 | 395 | 1.38x | 21,003 | 1 | 168.1 | 0.2 |
+| `read/realistic` | 764 | 1,688 | 2.21x | 2,719 | 2 | 258.2 | 0.1 |
+| `read/empty_fields` | 95 | 335 | 3.54x | 14 | 2 | 5.0 | 0.1 |
+| `read/1B_fields` | 162 | 606 | 3.74x | 13,124 | 2 | 209.9 | 0.1 |
+| `read/4B_fields` | 379 | 1,118 | 2.95x | 5,261 | 2 | 250.9 | 0.1 |
+| `read/8B_fields` | 638 | 1,522 | 2.39x | 2,932 | 2 | 232.8 | 0.1 |
+| `read/20B_fields` | 1,185 | 2,063 | 1.74x | 1,268 | 2 | 259.5 | 0.1 |
+| `read/40B_fields` | 1,829 | 2,222 | 1.21x | 659 | 2 | 266.4 | 0.1 |
+| `read/100B_fields` | 3,150 | 7,350 | 2.33x | 279 | 2 | 267.7 | 0.1 |
+| `read/300B_fields` | 5,081 | 12,164 | 2.39x | 107 | 2 | 277.1 | 0.1 |
+| `read/1KB_fields` | 5,767 | 13,740 | 2.38x | 49 | 4 | 327.5 | 24.1 |
+| `read/10KB_fields` | 4,714 | 9,903 | 2.10x | 28 | 6 | 570.1 | 120.4 |
+| `read/64KB_fields` | 4,748 | 9,185 | 1.93x | 35 | 10 | 3,874.9 | 1,017.6 |
+| `read/1MB_fields` | 3,297 | 5,409 | 1.64x | 40 | 14 | 30,226.8 | 8,186.2 |
+| `read/quoted_1B` | 315 | 642 | 2.04x | 6,570 | 2 | 107.5 | 0.1 |
+| `read/quoted_3B` | 453 | 962 | 2.12x | 4,387 | 2 | 141.6 | 0.1 |
+| `read/quoted_20B` | 1,263 | 2,263 | 1.79x | 1,210 | 2 | 228.9 | 0.1 |
+| `read/quoted_300B` | 5,450 | 8,636 | 1.58x | 106 | 2 | 274.1 | 0.1 |
+| `read/quoted_64KB` | 4,430 | 6,471 | 1.46x | 35 | 10 | 3,874.9 | 1,017.6 |
+| `read/one_column_3B` | 135 | 364 | 2.69x | 65,544 | 2 | 209.0 | 0.1 |
+| `read/one_column_40B` | 926 | 1,663 | 1.80x | 6,401 | 2 | 303.9 | 0.1 |
+| `read/500_columns` | 486 | 1,112 | 2.29x | 123 | 2 | 275.4 | 0.1 |
+| `read/crlf` | 630 | 1,552 | 2.46x | 2,900 | 2 | 230.3 | 0.1 |
+| `read/line_breaks` | 715 | 2,099 | 2.94x | 1,709 | 2 | 243.0 | 0.1 |
+| `read/escaped_quotes` | 703 | 1,273 | 1.81x | 1,160 | 2 | 219.3 | 0.1 |
+| `read/only_quotes` | 266 | 449 | 1.69x | 1,237 | 2 | 138.2 | 0.1 |
+| `read/json` | 499 | 1,015 | 2.04x | 2,663 | 2 | 211.5 | 0.1 |
+| `read/two_line_file` | 16 | 74 | 4.62x | 11 | 2 | 4.3 | 0.1 |
+| `read/lazy_quotes` | 655 | 1,309 | 2.00x | 3,296 | 2 | 261.3 | 0.1 |
+| `read/bad_rows` | 187 | 545 | 2.91x | 27,608 | 2 | 759.0 | 0.1 |
+| `read/blank_lines` | 130 | 326 | 2.50x | 32,780 | 2 | 106.8 | 0.1 |
+| `read/comments` | 856 | 1,245 | 1.45x | 2,219 | 3 | 211.3 | 0.1 |
+| `read/trim_space` | 566 | 979 | 1.73x | 2,537 | 2 | 241.1 | 0.1 |
+| `read/crlf_line_breaks` | 741 | 1,060 | 1.43x | 1,597 | 2 | 227.2 | 0.1 |
+| `read/ReadAll` | 530 | 634 | 1.20x | 5,029 | 24 | 785.5 | 696.9 |
+| `read/typed_values` | 309 | 381 | 1.23x | 7,015 | 5 | 223.4 | 0.1 |
+| `read/field_positions` | 551 | 639 | 1.16x | 5,016 | 1 | 278.2 | 0.0 |
+| `write/realistic` | 778 | 1,614 | 2.08x | 1 | 0 | 4.0 | 0.0 |
+| `write/empty_fields` | 148 | 180 | 1.22x | 1 | 0 | 4.0 | 0.0 |
+| `write/1B_fields` | 220 | 467 | 2.12x | 1 | 0 | 4.0 | 0.0 |
+| `write/4B_fields` | 472 | 928 | 1.97x | 1 | 0 | 4.0 | 0.0 |
+| `write/8B_fields` | 726 | 1,302 | 1.79x | 1 | 0 | 4.0 | 0.0 |
+| `write/20B_fields` | 1,102 | 1,792 | 1.63x | 1 | 0 | 4.0 | 0.0 |
+| `write/40B_fields` | 1,346 | 2,490 | 1.85x | 1 | 0 | 4.0 | 0.0 |
+| `write/100B_fields` | 1,579 | 2,927 | 1.85x | 1 | 0 | 4.0 | 0.0 |
+| `write/300B_fields` | 1,657 | 3,272 | 1.98x | 1 | 0 | 4.0 | 0.0 |
+| `write/1KB_fields` | 1,761 | 3,521 | 2.00x | 1 | 0 | 4.0 | 0.0 |
+| `write/10KB_fields` | 1,829 | 3,693 | 2.02x | 1 | 0 | 4.0 | 0.0 |
+| `write/64KB_fields` | 1,853 | 3,704 | 2.00x | 1 | 0 | 4.0 | 0.0 |
+| `write/1MB_fields` | 1,858 | 3,711 | 2.00x | 1 | 0 | 4.0 | 0.0 |
+| `write/quoted_1B` | 263 | 396 | 1.50x | 1 | 0 | 4.0 | 0.0 |
+| `write/quoted_3B` | 274 | 572 | 2.09x | 1 | 0 | 4.0 | 0.0 |
+| `write/quoted_20B` | 784 | 2,080 | 2.65x | 1 | 0 | 4.0 | 0.0 |
+| `write/quoted_300B` | 1,930 | 17,875 | 9.26x | 1 | 0 | 4.0 | 0.0 |
+| `write/quoted_64KB` | 2,301 | 30,584 | 13.29x | 1 | 0 | 4.0 | 0.0 |
+| `write/one_column_3B` | 378 | 601 | 1.59x | 1 | 0 | 4.0 | 0.0 |
+| `write/one_column_40B` | 1,316 | 2,191 | 1.67x | 1 | 0 | 4.0 | 0.0 |
+| `write/500_columns` | 558 | 1,163 | 2.09x | 1 | 0 | 4.0 | 0.0 |
+| `write/crlf` | 724 | 1,304 | 1.80x | 1 | 0 | 4.0 | 0.0 |
+| `write/line_breaks` | 578 | 2,378 | 4.12x | 1 | 0 | 4.0 | 0.0 |
+| `write/escaped_quotes` | 368 | 1,073 | 2.91x | 1 | 0 | 4.0 | 0.0 |
+| `write/only_quotes` | 174 | 412 | 2.37x | 1 | 0 | 4.0 | 0.0 |
+| `write/json` | 400 | 971 | 2.43x | 1 | 0 | 4.0 | 0.0 |
+| `write/two_line_file` | 26 | 248 | 9.52x | 1 | 0 | 4.0 | 0.0 |
+| `write/crlf_line_breaks` | 586 | 1,157 | 1.97x | 1 | 0 | 4.0 | 0.0 |
+| `write/realistic_bufio` | 781 | 1,500 | 1.92x | 0 | 0 | 0.0 | 0.0 |
+| `write/one_column_3B_bufio` | 385 | 449 | 1.17x | 0 | 0 | 0.0 | 0.0 |
+| `write/typed_values` | 294 | 396 | 1.35x | 21,003 | 1 | 168.1 | 0.2 |
 
 </details>
 
 <details>
-<summary>All 62 cases: AMD EPYC 9V74 (GitHub amd64)</summary>
+<summary>All 67 cases: Intel Xeon 6975P-C (GitHub amd64)</summary>
 
 | Case | `encoding/csv` MB/s | go-zerocsv MB/s | Ratio | `encoding/csv` allocations | go-zerocsv allocations | `encoding/csv` KB | go-zerocsv KB |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| `read/realistic` | 653 | 1,340 | 2.05x | 2,719 | 2 | 258.2 | 0.1 |
-| `read/empty_fields` | 75 | 267 | 3.56x | 14 | 2 | 5.0 | 0.1 |
-| `read/1B_fields` | 130 | 479 | 3.69x | 13,124 | 2 | 209.9 | 0.1 |
-| `read/4B_fields` | 315 | 894 | 2.84x | 5,261 | 2 | 250.9 | 0.1 |
-| `read/8B_fields` | 538 | 1,210 | 2.25x | 2,932 | 2 | 232.8 | 0.1 |
-| `read/20B_fields` | 1,047 | 1,627 | 1.55x | 1,268 | 2 | 259.5 | 0.1 |
-| `read/40B_fields` | 1,651 | 1,761 | 1.07x | 659 | 2 | 266.4 | 0.1 |
-| `read/100B_fields` | 2,693 | 5,774 | 2.14x | 279 | 2 | 267.7 | 0.1 |
-| `read/300B_fields` | 3,958 | 9,465 | 2.39x | 107 | 2 | 277.1 | 0.1 |
-| `read/1KB_fields` | 4,229 | 12,088 | 2.86x | 49 | 4 | 327.5 | 24.1 |
-| `read/10KB_fields` | 3,430 | 9,422 | 2.75x | 28 | 6 | 570.1 | 120.2 |
-| `read/64KB_fields` | 3,626 | 8,687 | 2.40x | 35 | 10 | 3,874.9 | 1,016.9 |
-| `read/1MB_fields` | 3,570 | 6,120 | 1.71x | 40 | 14 | 30,226.8 | 8,185.0 |
-| `read/quoted_1B` | 252 | 322 | 1.28x | 6,570 | 2 | 107.5 | 0.1 |
-| `read/quoted_3B` | 366 | 482 | 1.32x | 4,387 | 2 | 141.6 | 0.1 |
-| `read/quoted_20B` | 1,109 | 1,358 | 1.23x | 1,210 | 2 | 228.9 | 0.1 |
-| `read/quoted_300B` | 4,096 | 6,128 | 1.50x | 106 | 2 | 274.1 | 0.1 |
-| `read/quoted_64KB` | 3,635 | 6,138 | 1.69x | 35 | 10 | 3,874.9 | 1,016.9 |
-| `read/one_column_3B` | 110 | 295 | 2.68x | 65,544 | 2 | 209.0 | 0.1 |
-| `read/one_column_40B` | 837 | 1,326 | 1.58x | 6,401 | 2 | 303.9 | 0.1 |
-| `read/500_columns` | 412 | 880 | 2.13x | 123 | 2 | 275.4 | 0.1 |
-| `read/crlf` | 537 | 1,229 | 2.29x | 2,900 | 2 | 230.3 | 0.1 |
-| `read/line_breaks` | 615 | 1,622 | 2.64x | 1,709 | 2 | 243.0 | 0.1 |
-| `read/escaped_quotes` | 598 | 819 | 1.37x | 1,160 | 2 | 219.3 | 0.1 |
-| `read/only_quotes` | 212 | 319 | 1.51x | 1,237 | 2 | 138.2 | 0.1 |
-| `read/json` | 418 | 772 | 1.84x | 2,663 | 2 | 211.5 | 0.1 |
-| `read/two_line_file` | 12 | 61 | 5.13x | 11 | 2 | 4.3 | 0.1 |
-| `read/lazy_quotes` | 544 | 1,036 | 1.91x | 3,296 | 3 | 261.3 | 0.1 |
-| `read/bad_rows` | 155 | 326 | 2.11x | 27,608 | 2 | 759.0 | 0.1 |
-| `read/blank_lines` | 102 | 200 | 1.96x | 32,780 | 2 | 106.8 | 0.1 |
-| `read/ReadAll` | 460 | 543 | 1.18x | 5,029 | 24 | 785.5 | 696.6 |
-| `read/typed_values` | 242 | 293 | 1.21x | 7,015 | 5 | 223.4 | 0.1 |
-| `write/realistic` | 600 | 1,265 | 2.11x | 1 | 0 | 4.0 | 0.0 |
-| `write/empty_fields` | 110 | 265 | 2.40x | 1 | 0 | 4.0 | 0.0 |
-| `write/1B_fields` | 169 | 428 | 2.52x | 1 | 0 | 4.0 | 0.0 |
-| `write/4B_fields` | 361 | 732 | 2.02x | 1 | 0 | 4.0 | 0.0 |
-| `write/8B_fields` | 550 | 1,033 | 1.88x | 1 | 0 | 4.0 | 0.0 |
-| `write/20B_fields` | 845 | 1,444 | 1.71x | 1 | 0 | 4.0 | 0.0 |
-| `write/40B_fields` | 1,051 | 1,987 | 1.89x | 1 | 0 | 4.0 | 0.0 |
-| `write/100B_fields` | 1,238 | 2,326 | 1.88x | 1 | 0 | 4.0 | 0.0 |
-| `write/300B_fields` | 1,298 | 2,599 | 2.00x | 1 | 0 | 4.0 | 0.0 |
-| `write/1KB_fields` | 1,380 | 2,770 | 2.01x | 1 | 0 | 4.0 | 0.0 |
-| `write/10KB_fields` | 1,231 | 2,897 | 2.35x | 1 | 0 | 4.0 | 0.0 |
-| `write/64KB_fields` | 1,454 | 2,910 | 2.00x | 1 | 0 | 4.0 | 0.0 |
-| `write/1MB_fields` | 1,458 | 2,917 | 2.00x | 1 | 0 | 4.0 | 0.1 |
-| `write/quoted_1B` | 199 | 322 | 1.62x | 1 | 0 | 4.0 | 0.0 |
-| `write/quoted_3B` | 208 | 466 | 2.24x | 1 | 0 | 4.0 | 0.0 |
-| `write/quoted_20B` | 613 | 1,662 | 2.71x | 1 | 0 | 4.0 | 0.0 |
-| `write/quoted_300B` | 1,549 | 14,118 | 9.11x | 1 | 0 | 4.0 | 0.0 |
-| `write/quoted_64KB` | 1,931 | 24,423 | 12.65x | 1 | 0 | 4.0 | 0.0 |
-| `write/one_column_3B` | 301 | 437 | 1.45x | 1 | 0 | 4.0 | 0.0 |
-| `write/one_column_40B` | 1,032 | 1,717 | 1.66x | 1 | 0 | 4.0 | 0.0 |
-| `write/500_columns` | 426 | 922 | 2.16x | 1 | 0 | 4.0 | 0.0 |
-| `write/crlf` | 554 | 1,045 | 1.89x | 1 | 0 | 4.0 | 0.0 |
-| `write/line_breaks` | 473 | 1,891 | 4.00x | 1 | 0 | 4.0 | 0.0 |
-| `write/escaped_quotes` | 307 | 863 | 2.81x | 1 | 0 | 4.0 | 0.0 |
-| `write/only_quotes` | 141 | 325 | 2.31x | 1 | 0 | 4.0 | 0.0 |
-| `write/json` | 322 | 761 | 2.36x | 1 | 0 | 4.0 | 0.0 |
-| `write/two_line_file` | 17 | 193 | 11.15x | 1 | 0 | 4.0 | 0.0 |
-| `write/realistic_bufio` | 607 | 1,196 | 1.97x | 0 | 0 | 0.0 | 0.0 |
-| `write/one_column_3B_bufio` | 297 | 328 | 1.11x | 0 | 0 | 0.0 | 0.0 |
-| `write/typed_values` | 225 | 315 | 1.40x | 21,003 | 1 | 168.1 | 0.2 |
+| `read/realistic` | 720 | 1,562 | 2.17x | 2,719 | 2 | 258.2 | 0.1 |
+| `read/empty_fields` | 87 | 311 | 3.56x | 14 | 2 | 5.0 | 0.1 |
+| `read/1B_fields` | 144 | 568 | 3.95x | 13,124 | 2 | 209.9 | 0.1 |
+| `read/4B_fields` | 335 | 1,021 | 3.05x | 5,261 | 2 | 250.9 | 0.1 |
+| `read/8B_fields` | 564 | 1,384 | 2.46x | 2,932 | 2 | 232.8 | 0.1 |
+| `read/20B_fields` | 1,100 | 1,927 | 1.75x | 1,268 | 2 | 259.5 | 0.1 |
+| `read/40B_fields` | 1,731 | 2,084 | 1.20x | 659 | 2 | 266.4 | 0.1 |
+| `read/100B_fields` | 2,701 | 5,646 | 2.09x | 279 | 2 | 267.7 | 0.1 |
+| `read/300B_fields` | 3,716 | 8,927 | 2.40x | 107 | 2 | 277.1 | 0.1 |
+| `read/1KB_fields` | 3,633 | 11,189 | 3.08x | 49 | 4 | 327.5 | 24.1 |
+| `read/10KB_fields` | 3,068 | 8,103 | 2.64x | 28 | 6 | 570.1 | 120.2 |
+| `read/64KB_fields` | 3,317 | 7,047 | 2.12x | 35 | 10 | 3,874.9 | 1,016.9 |
+| `read/1MB_fields` | 1,952 | 2,624 | 1.34x | 40 | 14 | 30,226.8 | 8,185.4 |
+| `read/quoted_1B` | 293 | 546 | 1.87x | 6,570 | 2 | 107.5 | 0.1 |
+| `read/quoted_3B` | 429 | 814 | 1.90x | 4,387 | 2 | 141.6 | 0.1 |
+| `read/quoted_20B` | 1,250 | 2,041 | 1.63x | 1,210 | 2 | 228.9 | 0.1 |
+| `read/quoted_300B` | 3,813 | 7,315 | 1.92x | 106 | 2 | 274.1 | 0.1 |
+| `read/quoted_64KB` | 3,503 | 5,245 | 1.50x | 35 | 10 | 3,874.9 | 1,016.9 |
+| `read/one_column_3B` | 117 | 355 | 3.02x | 65,544 | 2 | 209.0 | 0.1 |
+| `read/one_column_40B` | 918 | 1,570 | 1.71x | 6,401 | 2 | 303.9 | 0.1 |
+| `read/500_columns` | 478 | 1,008 | 2.11x | 123 | 2 | 275.4 | 0.1 |
+| `read/crlf` | 561 | 1,403 | 2.50x | 2,900 | 2 | 230.3 | 0.1 |
+| `read/line_breaks` | 657 | 1,975 | 3.01x | 1,709 | 2 | 243.0 | 0.1 |
+| `read/escaped_quotes` | 652 | 903 | 1.38x | 1,160 | 2 | 219.3 | 0.1 |
+| `read/only_quotes` | 229 | 311 | 1.35x | 1,237 | 2 | 138.2 | 0.1 |
+| `read/json` | 447 | 793 | 1.77x | 2,663 | 2 | 211.5 | 0.1 |
+| `read/two_line_file` | 10 | 71 | 7.01x | 11 | 2 | 4.3 | 0.1 |
+| `read/lazy_quotes` | 566 | 1,148 | 2.03x | 3,296 | 2 | 261.3 | 0.1 |
+| `read/bad_rows` | 154 | 533 | 3.46x | 27,608 | 2 | 759.0 | 0.1 |
+| `read/blank_lines` | 114 | 310 | 2.73x | 32,780 | 2 | 106.8 | 0.1 |
+| `read/comments` | 807 | 1,134 | 1.40x | 2,219 | 3 | 211.3 | 0.1 |
+| `read/trim_space` | 541 | 863 | 1.60x | 2,537 | 2 | 241.1 | 0.1 |
+| `read/crlf_line_breaks` | 685 | 943 | 1.38x | 1,597 | 2 | 227.2 | 0.1 |
+| `read/ReadAll` | 488 | 611 | 1.25x | 5,029 | 24 | 785.5 | 696.5 |
+| `read/typed_values` | 270 | 368 | 1.36x | 7,015 | 5 | 223.4 | 0.1 |
+| `read/field_positions` | 499 | 614 | 1.23x | 5,016 | 1 | 278.2 | 0.0 |
+| `write/realistic` | 616 | 1,514 | 2.46x | 1 | 0 | 4.0 | 0.0 |
+| `write/empty_fields` | 160 | 339 | 2.12x | 1 | 0 | 4.0 | 0.0 |
+| `write/1B_fields` | 196 | 374 | 1.90x | 1 | 0 | 4.0 | 0.0 |
+| `write/4B_fields` | 387 | 715 | 1.84x | 1 | 0 | 4.0 | 0.0 |
+| `write/8B_fields` | 549 | 1,119 | 2.04x | 1 | 0 | 4.0 | 0.0 |
+| `write/20B_fields` | 806 | 1,685 | 2.09x | 1 | 0 | 4.0 | 0.0 |
+| `write/40B_fields` | 862 | 2,290 | 2.66x | 1 | 0 | 4.0 | 0.0 |
+| `write/100B_fields` | 1,143 | 2,884 | 2.52x | 1 | 0 | 4.0 | 0.0 |
+| `write/300B_fields` | 1,358 | 3,048 | 2.24x | 1 | 0 | 4.0 | 0.0 |
+| `write/1KB_fields` | 1,462 | 3,498 | 2.39x | 1 | 0 | 4.0 | 0.0 |
+| `write/10KB_fields` | 1,513 | 3,799 | 2.51x | 1 | 0 | 4.0 | 0.0 |
+| `write/64KB_fields` | 1,528 | 3,799 | 2.49x | 1 | 0 | 4.0 | 0.0 |
+| `write/1MB_fields` | 1,529 | 3,789 | 2.48x | 1 | 0 | 4.0 | 0.1 |
+| `write/quoted_1B` | 240 | 364 | 1.52x | 1 | 0 | 4.0 | 0.0 |
+| `write/quoted_3B` | 257 | 517 | 2.01x | 1 | 0 | 4.0 | 0.0 |
+| `write/quoted_20B` | 701 | 1,800 | 2.57x | 1 | 0 | 4.0 | 0.0 |
+| `write/quoted_300B` | 1,968 | 14,917 | 7.58x | 1 | 0 | 4.0 | 0.0 |
+| `write/quoted_64KB` | 2,523 | 22,517 | 8.92x | 1 | 0 | 4.0 | 0.0 |
+| `write/one_column_3B` | 334 | 529 | 1.59x | 1 | 0 | 4.0 | 0.0 |
+| `write/one_column_40B` | 854 | 2,039 | 2.39x | 1 | 0 | 4.0 | 0.0 |
+| `write/500_columns` | 482 | 1,030 | 2.14x | 1 | 0 | 4.0 | 0.0 |
+| `write/crlf` | 553 | 1,133 | 2.05x | 1 | 0 | 4.0 | 0.0 |
+| `write/line_breaks` | 530 | 2,255 | 4.26x | 1 | 0 | 4.0 | 0.0 |
+| `write/escaped_quotes` | 343 | 957 | 2.79x | 1 | 0 | 4.0 | 0.0 |
+| `write/only_quotes` | 160 | 259 | 1.62x | 1 | 0 | 4.0 | 0.0 |
+| `write/json` | 351 | 599 | 1.71x | 1 | 0 | 4.0 | 0.0 |
+| `write/two_line_file` | 15 | 244 | 16.71x | 1 | 0 | 4.0 | 0.0 |
+| `write/crlf_line_breaks` | 541 | 928 | 1.71x | 1 | 0 | 4.0 | 0.0 |
+| `write/realistic_bufio` | 619 | 1,417 | 2.29x | 0 | 0 | 0.0 | 0.0 |
+| `write/one_column_3B_bufio` | 335 | 377 | 1.12x | 0 | 0 | 0.0 | 0.0 |
+| `write/typed_values` | 242 | 358 | 1.48x | 21,003 | 1 | 168.1 | 0.2 |
 
 </details>
 
 <details>
-<summary>All 62 cases: Neoverse-N2 (GitHub arm64)</summary>
+<summary>All 67 cases: Neoverse-N2 (GitHub arm64)</summary>
 
 | Case | `encoding/csv` MB/s | go-zerocsv MB/s | Ratio | `encoding/csv` allocations | go-zerocsv allocations | `encoding/csv` KB | go-zerocsv KB |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| `read/realistic` | 522 | 1,274 | 2.44x | 2,719 | 2 | 258.2 | 0.1 |
-| `read/empty_fields` | 66 | 247 | 3.75x | 14 | 2 | 5.0 | 0.1 |
-| `read/1B_fields` | 101 | 449 | 4.42x | 13,124 | 2 | 209.9 | 0.1 |
-| `read/4B_fields` | 231 | 843 | 3.64x | 5,261 | 2 | 250.9 | 0.1 |
-| `read/8B_fields` | 393 | 1,065 | 2.71x | 2,932 | 2 | 232.8 | 0.1 |
-| `read/20B_fields` | 799 | 1,610 | 2.02x | 1,268 | 2 | 259.5 | 0.1 |
-| `read/40B_fields` | 1,145 | 1,683 | 1.47x | 659 | 2 | 266.4 | 0.1 |
-| `read/100B_fields` | 1,687 | 3,934 | 2.33x | 279 | 2 | 267.7 | 0.1 |
-| `read/300B_fields` | 2,498 | 6,116 | 2.45x | 107 | 2 | 277.1 | 0.1 |
-| `read/1KB_fields` | 2,561 | 6,610 | 2.58x | 49 | 4 | 327.5 | 24.1 |
-| `read/10KB_fields` | 2,235 | 5,202 | 2.33x | 28 | 6 | 570.1 | 120.3 |
-| `read/64KB_fields` | 2,558 | 5,417 | 2.12x | 35 | 10 | 3,874.9 | 1,016.8 |
-| `read/1MB_fields` | 3,320 | 5,926 | 1.79x | 40 | 14 | 30,226.8 | 8,185.7 |
-| `read/quoted_1B` | 193 | 269 | 1.39x | 6,570 | 2 | 107.5 | 0.1 |
-| `read/quoted_3B` | 276 | 400 | 1.45x | 4,387 | 2 | 141.6 | 0.1 |
-| `read/quoted_20B` | 839 | 1,162 | 1.39x | 1,210 | 2 | 228.9 | 0.1 |
-| `read/quoted_300B` | 2,603 | 4,479 | 1.72x | 106 | 2 | 274.1 | 0.1 |
-| `read/quoted_64KB` | 2,430 | 3,943 | 1.62x | 35 | 10 | 3,874.9 | 1,017.0 |
-| `read/one_column_3B` | 77 | 243 | 3.14x | 65,544 | 2 | 209.0 | 0.1 |
-| `read/one_column_40B` | 618 | 1,200 | 1.94x | 6,401 | 2 | 303.9 | 0.1 |
-| `read/500_columns` | 336 | 890 | 2.65x | 123 | 2 | 275.4 | 0.1 |
-| `read/crlf` | 395 | 1,084 | 2.74x | 2,900 | 2 | 230.3 | 0.1 |
-| `read/line_breaks` | 463 | 1,453 | 3.14x | 1,709 | 2 | 243.0 | 0.1 |
-| `read/escaped_quotes` | 423 | 704 | 1.66x | 1,160 | 2 | 219.3 | 0.1 |
-| `read/only_quotes` | 140 | 290 | 2.07x | 1,237 | 2 | 138.2 | 0.1 |
-| `read/json` | 294 | 698 | 2.38x | 2,663 | 2 | 211.5 | 0.1 |
-| `read/two_line_file` | 9 | 47 | 5.33x | 11 | 2 | 4.3 | 0.1 |
-| `read/lazy_quotes` | 447 | 907 | 2.03x | 3,296 | 3 | 261.3 | 0.1 |
-| `read/bad_rows` | 107 | 284 | 2.66x | 27,608 | 2 | 759.0 | 0.1 |
-| `read/blank_lines` | 81 | 180 | 2.21x | 32,780 | 2 | 106.8 | 0.1 |
-| `read/ReadAll` | 349 | 494 | 1.42x | 5,029 | 24 | 785.5 | 696.6 |
-| `read/typed_values` | 182 | 267 | 1.47x | 7,015 | 5 | 223.4 | 0.1 |
-| `write/realistic` | 534 | 1,173 | 2.20x | 1 | 0 | 4.0 | 0.0 |
-| `write/empty_fields` | 109 | 251 | 2.31x | 1 | 0 | 4.0 | 0.0 |
-| `write/1B_fields` | 167 | 262 | 1.57x | 1 | 0 | 4.0 | 0.0 |
-| `write/4B_fields` | 354 | 702 | 1.98x | 1 | 0 | 4.0 | 0.0 |
-| `write/8B_fields` | 480 | 850 | 1.77x | 1 | 0 | 4.0 | 0.0 |
-| `write/20B_fields` | 774 | 1,261 | 1.63x | 1 | 0 | 4.0 | 0.0 |
-| `write/40B_fields` | 941 | 1,728 | 1.84x | 1 | 0 | 4.0 | 0.0 |
-| `write/100B_fields` | 1,095 | 1,961 | 1.79x | 1 | 0 | 4.0 | 0.0 |
-| `write/300B_fields` | 1,199 | 2,037 | 1.70x | 1 | 0 | 4.0 | 0.0 |
-| `write/1KB_fields` | 1,244 | 2,195 | 1.77x | 1 | 0 | 4.0 | 0.0 |
-| `write/10KB_fields` | 1,307 | 2,377 | 1.82x | 1 | 0 | 4.0 | 0.0 |
-| `write/64KB_fields` | 1,332 | 2,385 | 1.79x | 1 | 0 | 4.0 | 0.0 |
-| `write/1MB_fields` | 1,330 | 2,388 | 1.80x | 1 | 0 | 4.0 | 0.1 |
-| `write/quoted_1B` | 184 | 257 | 1.39x | 1 | 0 | 4.0 | 0.0 |
-| `write/quoted_3B` | 199 | 379 | 1.91x | 1 | 0 | 4.0 | 0.0 |
-| `write/quoted_20B` | 503 | 1,347 | 2.67x | 1 | 0 | 4.0 | 0.0 |
-| `write/quoted_300B` | 1,317 | 9,151 | 6.95x | 1 | 0 | 4.0 | 0.0 |
-| `write/quoted_64KB` | 1,562 | 10,497 | 6.72x | 1 | 0 | 4.0 | 0.0 |
-| `write/one_column_3B` | 282 | 443 | 1.57x | 1 | 0 | 4.0 | 0.0 |
-| `write/one_column_40B` | 917 | 1,539 | 1.68x | 1 | 0 | 4.0 | 0.0 |
-| `write/500_columns` | 416 | 897 | 2.16x | 1 | 0 | 4.0 | 0.0 |
-| `write/crlf` | 481 | 870 | 1.81x | 1 | 0 | 4.0 | 0.0 |
-| `write/line_breaks` | 367 | 1,540 | 4.19x | 1 | 0 | 4.0 | 0.0 |
-| `write/escaped_quotes` | 247 | 590 | 2.39x | 1 | 0 | 4.0 | 0.0 |
-| `write/only_quotes` | 117 | 177 | 1.51x | 1 | 0 | 4.0 | 0.0 |
-| `write/json` | 236 | 475 | 2.02x | 1 | 0 | 4.0 | 0.0 |
-| `write/two_line_file` | 12 | 193 | 16.06x | 1 | 0 | 4.0 | 0.0 |
-| `write/realistic_bufio` | 540 | 1,100 | 2.04x | 0 | 0 | 0.0 | 0.0 |
-| `write/one_column_3B_bufio` | 283 | 302 | 1.07x | 0 | 0 | 0.0 | 0.0 |
-| `write/typed_values` | 180 | 266 | 1.47x | 21,003 | 1 | 168.1 | 0.2 |
+| `read/realistic` | 511 | 1,302 | 2.55x | 2,719 | 2 | 258.2 | 0.1 |
+| `read/empty_fields` | 65 | 248 | 3.80x | 14 | 2 | 5.0 | 0.1 |
+| `read/1B_fields` | 98 | 452 | 4.60x | 13,124 | 2 | 209.9 | 0.1 |
+| `read/4B_fields` | 228 | 849 | 3.72x | 5,261 | 2 | 250.9 | 0.1 |
+| `read/8B_fields` | 389 | 1,074 | 2.76x | 2,932 | 2 | 232.8 | 0.1 |
+| `read/20B_fields` | 785 | 1,624 | 2.07x | 1,268 | 2 | 259.5 | 0.1 |
+| `read/40B_fields` | 1,129 | 1,706 | 1.51x | 659 | 2 | 266.4 | 0.1 |
+| `read/100B_fields` | 1,687 | 3,931 | 2.33x | 279 | 2 | 267.7 | 0.1 |
+| `read/300B_fields` | 2,462 | 6,093 | 2.47x | 107 | 2 | 277.1 | 0.1 |
+| `read/1KB_fields` | 2,429 | 6,531 | 2.69x | 49 | 4 | 327.5 | 24.1 |
+| `read/10KB_fields` | 2,182 | 5,183 | 2.38x | 28 | 6 | 570.1 | 120.3 |
+| `read/64KB_fields` | 2,242 | 4,819 | 2.15x | 35 | 10 | 3,874.9 | 1,016.7 |
+| `read/1MB_fields` | 3,108 | 5,636 | 1.81x | 40 | 14 | 30,226.8 | 8,185.5 |
+| `read/quoted_1B` | 192 | 452 | 2.35x | 6,570 | 2 | 107.5 | 0.1 |
+| `read/quoted_3B` | 272 | 675 | 2.48x | 4,387 | 2 | 141.6 | 0.1 |
+| `read/quoted_20B` | 814 | 1,735 | 2.13x | 1,210 | 2 | 228.9 | 0.1 |
+| `read/quoted_300B` | 2,490 | 5,115 | 2.05x | 106 | 2 | 274.1 | 0.1 |
+| `read/quoted_64KB` | 2,409 | 3,780 | 1.57x | 35 | 10 | 3,874.9 | 1,017.0 |
+| `read/one_column_3B` | 78 | 235 | 3.02x | 65,544 | 2 | 209.0 | 0.1 |
+| `read/one_column_40B` | 618 | 1,233 | 1.99x | 6,401 | 2 | 303.9 | 0.1 |
+| `read/500_columns` | 323 | 891 | 2.76x | 123 | 2 | 275.4 | 0.1 |
+| `read/crlf` | 379 | 1,093 | 2.89x | 2,900 | 2 | 230.3 | 0.1 |
+| `read/line_breaks` | 453 | 1,680 | 3.71x | 1,709 | 2 | 243.0 | 0.1 |
+| `read/escaped_quotes` | 413 | 923 | 2.23x | 1,160 | 2 | 219.3 | 0.1 |
+| `read/only_quotes` | 140 | 339 | 2.43x | 1,237 | 2 | 138.2 | 0.1 |
+| `read/json` | 288 | 751 | 2.61x | 2,663 | 2 | 211.5 | 0.1 |
+| `read/two_line_file` | 8 | 46 | 5.67x | 11 | 2 | 4.3 | 0.1 |
+| `read/lazy_quotes` | 438 | 904 | 2.06x | 3,296 | 2 | 261.3 | 0.1 |
+| `read/bad_rows` | 102 | 369 | 3.60x | 27,608 | 2 | 759.0 | 0.1 |
+| `read/blank_lines` | 78 | 241 | 3.08x | 32,780 | 2 | 106.8 | 0.1 |
+| `read/comments` | 550 | 750 | 1.36x | 2,219 | 3 | 211.3 | 0.1 |
+| `read/trim_space` | 376 | 617 | 1.64x | 2,537 | 2 | 241.1 | 0.1 |
+| `read/crlf_line_breaks` | 414 | 740 | 1.79x | 1,597 | 2 | 227.2 | 0.1 |
+| `read/ReadAll` | 330 | 481 | 1.46x | 5,029 | 24 | 785.5 | 696.6 |
+| `read/typed_values` | 177 | 256 | 1.45x | 7,015 | 5 | 223.4 | 0.1 |
+| `read/field_positions` | 348 | 469 | 1.35x | 5,016 | 1 | 278.2 | 0.1 |
+| `write/realistic` | 535 | 1,153 | 2.15x | 1 | 0 | 4.0 | 0.0 |
+| `write/empty_fields` | 108 | 212 | 1.95x | 1 | 0 | 4.0 | 0.0 |
+| `write/1B_fields` | 168 | 328 | 1.95x | 1 | 0 | 4.0 | 0.0 |
+| `write/4B_fields` | 353 | 692 | 1.96x | 1 | 0 | 4.0 | 0.0 |
+| `write/8B_fields` | 481 | 841 | 1.75x | 1 | 0 | 4.0 | 0.0 |
+| `write/20B_fields` | 768 | 1,264 | 1.65x | 1 | 0 | 4.0 | 0.0 |
+| `write/40B_fields` | 939 | 1,719 | 1.83x | 1 | 0 | 4.0 | 0.0 |
+| `write/100B_fields` | 1,106 | 1,958 | 1.77x | 1 | 0 | 4.0 | 0.0 |
+| `write/300B_fields` | 1,189 | 2,038 | 1.72x | 1 | 0 | 4.0 | 0.0 |
+| `write/1KB_fields` | 1,233 | 2,200 | 1.78x | 1 | 0 | 4.0 | 0.0 |
+| `write/10KB_fields` | 1,294 | 2,393 | 1.85x | 1 | 0 | 4.0 | 0.0 |
+| `write/64KB_fields` | 1,326 | 2,403 | 1.81x | 1 | 0 | 4.0 | 0.0 |
+| `write/1MB_fields` | 1,329 | 2,399 | 1.81x | 1 | 0 | 4.0 | 0.0 |
+| `write/quoted_1B` | 184 | 250 | 1.36x | 1 | 0 | 4.0 | 0.0 |
+| `write/quoted_3B` | 199 | 369 | 1.86x | 1 | 0 | 4.0 | 0.0 |
+| `write/quoted_20B` | 503 | 1,323 | 2.63x | 1 | 0 | 4.0 | 0.0 |
+| `write/quoted_300B` | 1,313 | 9,008 | 6.86x | 1 | 0 | 4.0 | 0.0 |
+| `write/quoted_64KB` | 1,560 | 10,377 | 6.65x | 1 | 0 | 4.0 | 0.0 |
+| `write/one_column_3B` | 281 | 426 | 1.52x | 1 | 0 | 4.0 | 0.0 |
+| `write/one_column_40B` | 917 | 1,515 | 1.65x | 1 | 0 | 4.0 | 0.0 |
+| `write/500_columns` | 416 | 889 | 2.14x | 1 | 0 | 4.0 | 0.0 |
+| `write/crlf` | 481 | 855 | 1.78x | 1 | 0 | 4.0 | 0.0 |
+| `write/line_breaks` | 368 | 1,522 | 4.14x | 1 | 0 | 4.0 | 0.0 |
+| `write/escaped_quotes` | 247 | 587 | 2.38x | 1 | 0 | 4.0 | 0.0 |
+| `write/only_quotes` | 118 | 177 | 1.51x | 1 | 0 | 4.0 | 0.0 |
+| `write/json` | 233 | 471 | 2.02x | 1 | 0 | 4.0 | 0.0 |
+| `write/two_line_file` | 11 | 193 | 16.95x | 1 | 0 | 4.0 | 0.0 |
+| `write/crlf_line_breaks` | 380 | 715 | 1.88x | 1 | 0 | 4.0 | 0.0 |
+| `write/realistic_bufio` | 543 | 1,089 | 2.00x | 0 | 0 | 0.0 | 0.0 |
+| `write/one_column_3B_bufio` | 283 | 300 | 1.06x | 0 | 0 | 0.0 | 0.0 |
+| `write/typed_values` | 177 | 259 | 1.47x | 21,003 | 1 | 168.1 | 0.2 |
 
 </details>
 

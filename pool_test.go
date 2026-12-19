@@ -162,7 +162,8 @@ func TestReusedMemoryHoldsNoEarlierInput(t *testing.T) {
 	for i := range parityReadTests {
 		tt := &parityReadTests[i]
 		if tt.skipReason() == "" && tt.Comma == 0 && !tt.LazyQuotes {
-			inputs = append(inputs, parityMarkers.Replace(tt.Input))
+			_, _, input := parityPositions(tt.Input)
+			inputs = append(inputs, input)
 		}
 	}
 	marked := 0
