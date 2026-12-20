@@ -1,23 +1,47 @@
-# go-zerocsv
-
 [![Go Reference](https://pkg.go.dev/badge/github.com/fikrimohammad/go-zerocsv.svg)](https://pkg.go.dev/github.com/fikrimohammad/go-zerocsv)
 [![CI](https://github.com/fikrimohammad/go-zerocsv/actions/workflows/ci.yml/badge.svg)](https://github.com/fikrimohammad/go-zerocsv/actions/workflows/ci.yml)
 [![License](https://img.shields.io/github/license/fikrimohammad/go-zerocsv.svg)](LICENSE)
 
-A CSV reader and writer for Go that does not allocate per record. It parses
-CSV the same way as `encoding/csv` and is faster than it in all 67 benchmark
-cases on amd64 and arm64.
+# go-zerocsv - fast, zero-allocation CSV reader and writer for Go
 
-```bash
-go get github.com/fikrimohammad/go-zerocsv
-```
+## Requirement
 
-Requires Go 1.18 or later. No dependencies outside the standard library.
+- Go 1.18 or later
+- No dependencies outside the standard library
 
-## Reading
+## Features
+
+- Faster than [encoding/csv](https://pkg.go.dev/encoding/csv) in all 67
+  benchmark cases on amd64 and arm64: 1.1x to 5.9x for reading, 1.1x to 15x
+  for writing. See [benchmarks](#benchmarks).
+- No allocation per record. The Reader and Writer reuse one buffer each, taken
+  from a shared pool.
+- Parses CSV the same way as `encoding/csv`, including `LazyQuotes`,
+  `FieldsPerRecord`, `Comment`, `TrimLeadingSpace` and `UseCRLF`. Checked by
+  fuzz tests against `encoding/csv`.
+- Returns `encoding/csv`'s errors (`ErrFieldCount`, `ErrBareQuote`, `ErrQuote`)
+  in a `*csv.ParseError` with the same line and column.
+- Parses numbers and booleans straight from the buffer with `Record.Scan`.
+- Writes typed columns (`ColumnInt`, `ColumnFloat64`, ...) without `strconv`
+  or a string per value.
+- Supports `FieldPos`, `InputOffset` and custom types through `FieldScanner`
+  and `FieldValuer`.
+
+## Known limitations
+
+- A `Record` returned by `Read` is valid only until the next `Read` or
+  `ReadAll`, including the call that returns `io.EOF`. Records from `ReadAll`
+  stay valid.
+- The `*csv.ParseError` returned by `Read` is reused by the next call.
+- Delimiter and comment character must be a single byte.
+- `Reader` and `Writer` are not safe for concurrent use.
+
+## Usage
+
+Reading:
 
 ```go
-r := zerocsv.NewReader(strings.NewReader("id,name,score\n1,Alice,9.5\n"))
+r := zerocsv.NewReader(strings.NewReader("id,name,score\n1,Alice,9.5\n2,Bob,7.25\n"))
 for {
 	rec, err := r.Read()
 	if err == io.EOF {
@@ -27,7 +51,7 @@ for {
 		log.Fatal(err)
 	}
 	if rec.IsFirst() {
-		continue // header
+		continue
 	}
 	var id int
 	var name string
@@ -35,36 +59,27 @@ for {
 	if err := rec.Scan(&id, &name, &score); err != nil {
 		log.Fatal(err)
 	}
+	fmt.Println(id, name, score)
 }
+
+// Output:
+// 1 Alice 9.5
+// 2 Bob 7.25
 ```
 
-**A `Record` from `Read` is valid only until the next `Read` or `ReadAll`**,
-including the call that returns `io.EOF`. Copy what you keep. Records from
-`ReadAll` stay valid.
-
-| Method | Returns | Allocates |
-|---|---|---|
-| `Len()` | Number of fields | No |
-| `Scan(&a, &b, ...)` | Converts each field into its destination | Only for `*string`, a too-small `*[]byte`, and errors |
-| `String(i)` | Field `i`, or `""` if out of range | Yes |
-| `Bytes(i, dst)` | Field `i` copied into `dst` | Only if `dst` is too small |
-| `Strings()` | All fields | Yes |
-| `IsFirst()` | Whether this is the first row | No |
-| `Error()` | The error returned with the record, or nil | No |
-
-`Scan` takes one destination per field: `*string`, `*[]byte`, `*bool`, all
-`*int` and `*uint` types, `*float32`, `*float64`, or a `FieldScanner`. Numbers
-and booleans are parsed with `strconv`.
-
-## Writing
+Writing:
 
 ```go
 w := zerocsv.NewWriter(os.Stdout)
 row := make([]zerocsv.Column, 3)
-for _, u := range users {
-	row[0] = zerocsv.ColumnInt(u.ID)
-	row[1] = zerocsv.ColumnString(u.Name)
-	row[2] = zerocsv.ColumnFloat64(u.Score)
+for _, u := range []struct {
+	id    int
+	name  string
+	score float64
+}{{1, "Alice", 9.5}, {2, "Bob, Jr.", 7.25}} {
+	row[0] = zerocsv.ColumnInt(u.id)
+	row[1] = zerocsv.ColumnString(u.name)
+	row[2] = zerocsv.ColumnFloat64(u.score)
 	if err := w.Write(row...); err != nil {
 		log.Fatal(err)
 	}
@@ -72,123 +87,84 @@ for _, u := range users {
 if err := w.Flush(); err != nil {
 	log.Fatal(err)
 }
+
+// Output:
+// 1,Alice,9.5
+// 2,"Bob, Jr.",7.25
 ```
 
-| Column | Written as |
-|---|---|
-| `ColumnString`, `ColumnBytes` | The text. `ColumnBytes` does not copy the slice |
-| `ColumnInt`, `ColumnInt8` … `ColumnInt64` | Decimal |
-| `ColumnUint`, `ColumnUint8` … `ColumnUint64`, `ColumnUintptr` | Decimal |
-| `ColumnFloat64`, `ColumnFloat32` | Shortest exact decimal, no exponent; `NaN`, `+Inf`, `-Inf` |
-| `ColumnBool` | `true` or `false` |
-| `ColumnValuer` | The text from `AppendCSV`; nil is an empty field |
+Options, errors and types are documented at
+[pkg.go.dev](https://pkg.go.dev/github.com/fikrimohammad/go-zerocsv).
 
-`Write` does not allocate, except through a `ColumnValuer`. Quoting follows
-`encoding/csv`. `WriteAll` writes many records and flushes. Call `Flush` when
-done; until then the last records are only in memory.
+## Performance tips
 
-## Custom types
+- Reuse one `[]Column` for every record and pass it as `Write(row...)`.
+- Pass a pointer to `ColumnValuer`. A value larger than a pointer is copied to
+  the heap.
+- Use `Read` instead of `ReadAll` when records are not kept.
+- Read every Reader to the end. Its buffer then goes back to the pool.
+- Set `WithMaxBufferSize` to limit memory for untrusted input.
 
-```go
-type FieldScanner interface{ ScanCSV(field []byte) error }            // field is valid only during the call
-type FieldValuer interface{ AppendCSV(dst []byte) ([]byte, error) }  // append unquoted text to dst
+## Benchmarks
+
+Go 1.26.5, AMD Ryzen 5 8400F. Each case processes about 256 KB of CSV.
+
+- `realistic` - rows with text, numbers, a quoted field, a date, a bool and an
+  empty field.
+- `1B_fields` - rows of ten 1-byte fields.
+- `1MB_fields` - rows of two 1 MB fields.
+- `quoted_20B` - rows of ten 20-byte quoted fields.
+- `typed_values` - reading: `Scan` into typed values against `strconv` on
+  `[]string`. Writing: typed columns against `strconv` and `[]string`.
+- `realistic_bufio` - `realistic` written to a `*bufio.Writer`.
+- `stdlib` - `encoding/csv` with `ReuseRecord`.
+
+```
+$ go test ./benchmark -run '^$' -bench 'Compare/(read|write)/(realistic|1B_fields|quoted_20B|1MB_fields|typed_values)/' -benchmem
+goos: linux
+goarch: amd64
+pkg: github.com/fikrimohammad/go-zerocsv/benchmark
+cpu: AMD Ryzen 5 8400F 6-Core Processor
+BenchmarkCompare/read/realistic/stdlib-12            3337     346239 ns/op   757.25 MB/s    264386 B/op   2719 allocs/op
+BenchmarkCompare/read/realistic/zerocsv-12           7544     155564 ns/op  1685.42 MB/s        64 B/op      2 allocs/op
+BenchmarkCompare/read/1B_fields/stdlib-12             727    1639362 ns/op   159.92 MB/s    214896 B/op  13124 allocs/op
+BenchmarkCompare/read/1B_fields/zerocsv-12           2796     437867 ns/op   598.72 MB/s        67 B/op      2 allocs/op
+BenchmarkCompare/read/1MB_fields/stdlib-12            235    5098441 ns/op  3290.66 MB/s  30952212 B/op     40 allocs/op
+BenchmarkCompare/read/1MB_fields/zerocsv-12           364    3162123 ns/op  5305.69 MB/s   8382550 B/op     14 allocs/op
+BenchmarkCompare/read/quoted_20B/stdlib-12           5858     213677 ns/op  1227.27 MB/s    234368 B/op   1210 allocs/op
+BenchmarkCompare/read/quoted_20B/zerocsv-12          9409     115202 ns/op  2276.36 MB/s        64 B/op      2 allocs/op
+BenchmarkCompare/read/typed_values/stdlib-12         1350     830837 ns/op   311.73 MB/s    228736 B/op   7015 allocs/op
+BenchmarkCompare/read/typed_values/zerocsv-12        1755     682606 ns/op   379.43 MB/s       124 B/op      5 allocs/op
+BenchmarkCompare/write/realistic/stdlib-12           3469     339421 ns/op   772.46 MB/s      4096 B/op      1 allocs/op
+BenchmarkCompare/write/realistic/zerocsv-12          7384     166872 ns/op  1571.21 MB/s         0 B/op      0 allocs/op
+BenchmarkCompare/write/1B_fields/stdlib-12            998    1183896 ns/op   221.44 MB/s      4096 B/op      1 allocs/op
+BenchmarkCompare/write/1B_fields/zerocsv-12          1861     615436 ns/op   425.97 MB/s         3 B/op      0 allocs/op
+BenchmarkCompare/write/1MB_fields/stdlib-12           133    9062911 ns/op  1851.20 MB/s      4096 B/op      1 allocs/op
+BenchmarkCompare/write/1MB_fields/zerocsv-12          264    4566597 ns/op  3673.90 MB/s        22 B/op      0 allocs/op
+BenchmarkCompare/write/quoted_20B/stdlib-12          3442     338106 ns/op   775.61 MB/s      4096 B/op      1 allocs/op
+BenchmarkCompare/write/quoted_20B/zerocsv-12         9428     128705 ns/op  2037.53 MB/s         0 B/op      0 allocs/op
+BenchmarkCompare/write/realistic_bufio/stdlib-12     3499     338175 ns/op   775.31 MB/s         0 B/op      0 allocs/op
+BenchmarkCompare/write/realistic_bufio/zerocsv-12    6495     174138 ns/op  1505.65 MB/s         0 B/op      0 allocs/op
+BenchmarkCompare/write/typed_values/stdlib-12        1338     902741 ns/op   286.90 MB/s    172176 B/op  21003 allocs/op
+BenchmarkCompare/write/typed_values/zerocsv-12       1840     656542 ns/op   394.49 MB/s       160 B/op      1 allocs/op
 ```
 
-An error from `AppendCSV` stops the Writer, and nothing of that record is
-written.
+All 67 cases, 10 rounds each, as a ratio table:
 
-## Options
-
-| Option | Applies to | Default | Effect |
-|---|---|---|---|
-| `WithDelimiter(d byte)` | Reader, Writer | `','` | Single ASCII byte other than NUL, `"`, `\r`, `\n` |
-| `WithFieldsPerRecord(n)` | Reader, Writer | `0` | `n > 0`: exactly `n` fields. `0`: as many as the first record. `n < 0`: no check |
-| `WithLazyQuotes()` | Reader | Off | As `LazyQuotes` in `encoding/csv` |
-| `WithComment(c byte)` | Reader | None | As `Comment` in `encoding/csv` |
-| `WithTrimLeadingSpace()` | Reader | Off | As `TrimLeadingSpace` in `encoding/csv` |
-| `WithCRLF()` | Writer | Off | As `UseCRLF` in `encoding/csv` |
-| `WithBufferSize(n)` | Reader, Writer | `4096` | Initial buffer size |
-| `WithMaxBufferSize(n)` | Reader, Writer | No limit | Larger records return `ErrRecordTooLarge` |
-
-Reader and Writer have `FieldsPerRecord()`. The Reader has `InputOffset()` and
-`FieldPos(i)`, as in `encoding/csv`.
-
-## Errors
-
-| Error | Returned by | Reading continues |
-|---|---|---|
-| `ErrFieldCount` | `Read`, `ReadAll`, `Write` | Yes; the record is returned or written |
-| `ErrBareQuote`, `ErrQuote` | `Read`, `ReadAll` | Yes; the line is skipped |
-| `ErrRecordTooLarge` | All read and write methods | No |
-| `ErrInvalidDelim` | All read and write methods | No |
-| `ErrEmptyRecord` | `Write`, `Scan` | Yes |
-| `ErrNilDestination`, `ErrNilDestinationPointer` | `Scan` | Yes |
-| I/O and `AppendCSV` errors | Read and write methods | No |
-
-`ErrFieldCount`, `ErrBareQuote` and `ErrQuote` are the `encoding/csv` values.
-`Read` wraps them in a `*csv.ParseError` with the same line and column as
-`encoding/csv`. The Reader reuses that value until the next call.
-
-## Differences from `encoding/csv`
-
-| | `encoding/csv` | go-zerocsv |
-|---|---|---|
-| Record from `Read` | `[]string` | `Record`, valid until the next `Read` |
-| `*csv.ParseError` from `Read` | New per error | Reused per Reader |
-| `ReadAll` on error | No records | Records read before the error |
-| Bad quote in the first row | Sets the field count | Does not set the field count |
-| Values to write | `[]string` | Typed `Column` values |
-| Delimiter and comment | Any rune | Single byte |
-
-Reader and Writer are not safe for concurrent use.
-
-## Performance
-
-Throughput of go-zerocsv divided by `encoding/csv`, median of 10 rounds:
-
-| Case | Ryzen 5 8400F | EPYC 9V45 (GitHub amd64) | Neoverse-N2 (GitHub arm64) |
-|---|---:|---:|---:|
-| `read/realistic` | 2.21x | 1.95x | 2.53x |
-| `read/1B_fields` | 3.74x | 3.42x | 4.60x |
-| `read/40B_fields` | 1.22x | 1.07x | 1.48x |
-| `read/1MB_fields` | 1.62x | 1.44x | 1.77x |
-| `read/quoted_20B` | 1.82x | 1.77x | 2.08x |
-| `read/ReadAll` | 1.21x | 1.20x | 1.46x |
-| `read/typed_values` | 1.24x | 1.17x | 1.48x |
-| `read/field_positions` | 1.14x | 1.08x | 1.31x |
-| `write/realistic` | 2.07x | 2.20x | 2.14x |
-| `write/1B_fields` | 2.13x | 2.61x | 1.90x |
-| `write/1MB_fields` | 2.00x | 1.53x | 1.81x |
-| `write/quoted_1B` | 2.01x | 2.11x | 1.92x |
-| `write/quoted_300B` | 9.10x | 9.50x | 6.82x |
-| `write/one_column_3B_bufio` | 1.17x | 1.08x | 1.05x |
-| `write/typed_values` | 1.36x | 1.45x | 1.45x |
-
-Allocations for one pass over each case's input:
-
-| Case | `encoding/csv` | go-zerocsv |
-|---|---:|---:|
-| `read/realistic` | 2,719 (258 KB) | 2 (0.1 KB) |
-| `read/1MB_fields` | 40 (30,227 KB) | 14 (8,186 KB) |
-| `read/ReadAll` | 5,029 (786 KB) | 23 (697 KB) |
-| `write/realistic` | 1 (4 KB) | 0 |
-| `write/typed_values` | 21,003 (168 KB) | 1 (0.2 KB) |
-
-All 67 cases:
-
-```sh
-go test ./benchmark -run 'TestCompare$' -compare 10 -benchtime 200ms -timeout 0 -v
+```
+$ go test ./benchmark -run 'TestCompare$' -compare 10 -benchtime 200ms -timeout 0 -v
 ```
 
-## Contributing
+The same command runs on GitHub's amd64 and arm64 runners in the
+[Benchmark workflow](.github/workflows/benchmark.yml).
 
-```bash
-golangci-lint run ./...
-go test -race -count=1 ./...
+## Fuzzing
+
+```
 go test -run='^$' -fuzz='^FuzzReaderConformance$' -fuzztime=60s .
 ```
 
-The fuzz targets are listed in `.github/workflows/ci.yml`.
+All fuzz targets are listed in [ci.yml](.github/workflows/ci.yml).
 
 ## License
 
