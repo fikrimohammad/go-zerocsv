@@ -3,12 +3,11 @@
 # BenchmarkCompare between two source trees of the module, and prints a
 # Markdown table.
 #
-# Counts are measured with valgrind's callgrind, inside the benchmark loop
-# only, at 10 iterations and at N iterations:
-#   per op = (count at N - count at 10) / (N - 10)
-# N is chosen per case so that the difference covers about 100 million
-# instructions. A case whose change exceeds 2%, or that has no count, is
-# measured twice more, and the median of the three counts is used.
+# valgrind's cachegrind counts the instructions of the whole process at 5
+# iterations and at 5 + W iterations:
+#   per op = (count at 5 + W - count at 5) / W
+# The subtraction removes the setup. W is the number of iterations that take
+# about 30 ms without valgrind, and at least 10.
 #
 # Labels: "check with timing" above +2%, "gain" below -2%, else "neutral".
 # Exits non-zero when a case cannot be measured.
@@ -22,118 +21,73 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 export VALGRIND=${VALGRIND:-valgrind} work base head
 
+# $work/SIDE.cases has one line per case: its name and W.
 for side in base head; do
-	dir=${!side}
-	(cd "$dir" && go test -c -o "$work/$side.test" ./benchmark)
-	(cd "$dir/benchmark" && GOMAXPROCS=1 "$work/$side.test" -test.run '^$' \
-		-test.bench '^BenchmarkCompare/' -test.benchtime 1x) |
-		sed -n -E 's#^BenchmarkCompare/(.*)/zerocsv[[:space:]].*#\1#p' >"$work/$side.cases"
+	(cd "${!side}" && go test -c -o "$work/$side.test" ./benchmark)
+	(cd "${!side}/benchmark" && GOMAXPROCS=1 "$work/$side.test" -test.run '^$' \
+		-test.bench '^BenchmarkCompare/.*/.*/zerocsv$' -test.benchtime 30ms) |
+		awk 'sub(/^BenchmarkCompare\//, "") && sub(/\/zerocsv$/, "", $1) {
+			w = int(3e7 / $3); print $1, (w < 10 ? 10 : w)
+		}' >"$work/$side.cases"
+	[ -s "$work/$side.cases" ] || { echo "instr-ab: no benchmark cases in ${!side}" >&2; exit 1; }
 done
-cat "$work/base.cases" "$work/head.cases" | awk '!seen[$0]++' >"$work/cases"
 
-# measure SIDE INDEX N REP writes the instructions executed in the benchmark
-# loop of case number INDEX to $work/SIDE.INDEX.N.REP; empty on failure.
-measure() {
-	[ $# -eq 4 ] || return 0
-	local side=$1 idx=$2 n=$3 rep=$4 name out
-	name=$(sed -n "${idx}p" "$work/cases")
-	out="$work/$side.$idx.$n.$rep"
-	(cd "${!side}/benchmark" && GODEBUG=asyncpreemptoff=1 GOMAXPROCS=1 GOGC=off "$VALGRIND" \
-		--tool=callgrind --callgrind-out-file="$out.cg" \
-		--toggle-collect='*BenchmarkCompare.bench.func*' \
-		--toggle-collect='*benchmark_test.bench.func*' \
-		"$work/$side.test" -test.run '^$' -test.bench "^BenchmarkCompare/$name/zerocsv\$" \
-		-test.benchtime "${n}x" >/dev/null 2>&1) || true
-	sed -n 's/^summary: //p' "$out.cg" >"$out" 2>/dev/null || : >"$out"
-	rm -f "$out.cg"
+# count SIDE CASE W N prints "SIDE CASE W N COUNT"; COUNT is empty on failure.
+# Each part of the pattern is anchored, because Go matches parts as substrings:
+# "crlf" alone also selects crlf_line_breaks.
+count() {
+	local refs
+	refs=$(cd "${!1}/benchmark" && GODEBUG=asyncpreemptoff=1 GOMAXPROCS=1 GOGC=off "$VALGRIND" \
+		--tool=cachegrind --cache-sim=no --cachegrind-out-file=/dev/null \
+		"$work/$1.test" -test.run '^$' -test.bench "^BenchmarkCompare\$/^${2/\//\$/^}\$/^zerocsv\$" \
+		-test.benchtime "$4x" -test.memprofilerate 1000000000 2>&1 >/dev/null | sed -n 's/.*I *refs: *//p' | tr -d ,) || true
+	echo "$1 $2 $3 $4 $refs"
 }
-export -f measure
-run() { xargs -P "$(nproc)" -L 1 bash -c 'measure "$@"' _; }
+export -f count
 
-# sides INDEX prints the sides that have case number INDEX.
-sides() {
-	local name
-	name=$(sed -n "$1p" "$work/cases")
-	grep -qxF "$name" "$work/base.cases" && echo base
-	grep -qxF "$name" "$work/head.cases" && echo head
-	return 0
-}
-
-ncases=$(wc -l <"$work/cases")
-for idx in $(seq "$ncases"); do
-	for side in $(sides "$idx"); do echo "$side $idx 10 1"; done
-done | run
-
-# N per case, from the first side's count at 10 iterations (11 operations,
-# including the run with N = 1 that testing makes first).
-for idx in $(seq "$ncases"); do
-	side=$(sides "$idx" | sed -n 1p)
-	c=$(cat "$work/$side.$idx.10.1")
-	n=30
-	if [ -n "$c" ] && [ "$c" -gt 0 ]; then
-		n=$((10 + 100000000 * 11 / c))
-		[ "$n" -lt 30 ] && n=30
-		[ "$n" -gt 100000 ] && n=100000
-	fi
-	echo "$n" >"$work/n.$idx"
-	for s in $(sides "$idx"); do echo "$s $idx $n 1"; done
-done | run
-
-# perop SIDE INDEX prints the instructions per operation, using the median of
-# the repetitions present, or nothing.
-perop() {
-	local side=$1 idx=$2 n a b
-	n=$(cat "$work/n.$idx")
-	a=$(cat "$work/$side.$idx.10."* 2>/dev/null | grep . | sort -n | awk '{v[NR]=$1} END {if (NR) print v[int((NR+1)/2)]}')
-	b=$(cat "$work/$side.$idx.$n."* 2>/dev/null | grep . | sort -n | awk '{v[NR]=$1} END {if (NR) print v[int((NR+1)/2)]}')
-	[ -n "$a" ] && [ -n "$b" ] && [ "$b" -gt "$a" ] && echo $(((b - a) / (n - 10)))
-	return 0
-}
-
-# change INDEX prints the change in percent between base and head.
-change() {
-	local b h
-	b=$(perop base "$1") h=$(perop head "$1")
-	[ -n "$b" ] && [ -n "$h" ] && awk -v b="$b" -v h="$h" 'BEGIN { printf "%.2f\n", (h - b) * 100 / b }'
-	return 0
-}
-
-for idx in $(seq "$ncases"); do
-	[ "$(sides "$idx" | wc -l)" -eq 2 ] || continue
-	d=$(change "$idx")
-	if [ -z "$d" ] || awk -v d="$d" 'BEGIN { exit !(d > 2 || d < -2) }'; then
-		n=$(cat "$work/n.$idx")
-		for side in base head; do
-			for rep in 2 3; do echo "$side $idx 10 $rep"; echo "$side $idx $n $rep"; done
-		done
-	fi
-done | run
+# Both sides use the same W for a case: that of the base if it has the case.
+awk 'FNR == 1 { side = side == "" ? "base" : "head" }
+	{ if (!($1 in w)) w[$1] = $2
+	  print side, $1, w[$1], 5; print side, $1, w[$1], 5 + w[$1] }' \
+	"$work/base.cases" "$work/head.cases" |
+	xargs -P "$(nproc)" -L 1 bash -c 'count "$@"' _ >"$work/counts"
 
 if ! diff -r "$base/benchmark" "$head/benchmark" >/dev/null; then
-	echo "The benchmark code differs between base and head, so some cases measure different work."
+	echo "The benchmark code differs between base and head, so some cases may measure different work."
 	echo
 fi
-echo "| Case | Base | Head | Change | Label |"
-echo "|---|---:|---:|---:|---|"
-failed=0
-for idx in $(seq "$ncases"); do
-	name=$(sed -n "${idx}p" "$work/cases")
-	case $(sides "$idx" | tr '\n' ' ') in
-	'head ') echo "| $name | | $(perop head "$idx") | | new |" ;;
-	'base ') echo "| $name | $(perop base "$idx") | | | removed |" ;;
-	*)
-		b=$(perop base "$idx") h=$(perop head "$idx")
-		if [ -z "$b" ] || [ -z "$h" ]; then
-			echo "instr-ab: no instruction count for $name" >&2
-			failed=1
-			continue
-		fi
-		awk -v name="$name" -v b="$b" -v h="$h" 'BEGIN {
-			d = (h - b) * 100 / b
-			label = d > 2 ? "check with timing" : d < -2 ? "gain" : "neutral"
-			printf "| %s | %d | %d | %+.2f%% | %s |\n", name, b, h, d, label
-		}'
-		;;
-	esac
-done
-exit $failed
+awk '
+	FILENAME ~ /counts$/ {
+		if ($5 == "") next
+		if ($4 == 5) low[$1, $2] = $5
+		else { high[$1, $2] = $5; w[$2] = $3 }
+		next
+	}
+	FNR == 1 { side = side == "" ? "base" : "head" }
+	{ has[side, $1] = 1; if (!($1 in seen)) { seen[$1] = 1; order[++n] = $1 } }
+	function perop(side, c) {
+		if (!((side, c) in has)) return ""
+		if (!((side, c) in low) || !((side, c) in high) || high[side, c] <= low[side, c]) {
+			print "instr-ab: no instruction count for " c " (" side ")" > "/dev/stderr"
+			failed = 1
+			return ""
+		}
+		return sprintf("%.0f", (high[side, c] - low[side, c]) / w[c])
+	}
+	END {
+		print "| Case | Base | Head | Change | Label |"
+		print "|---|---:|---:|---:|---|"
+		for (i = 1; i <= n; i++) {
+			c = order[i]; b = perop("base", c); h = perop("head", c); change = ""
+			if (!(("base", c) in has)) label = "new"
+			else if (!(("head", c) in has)) label = "removed"
+			else if (b == "" || h == "") label = "not measured"
+			else {
+				d = (h - b) * 100 / b
+				change = sprintf("%+.2f%%", d)
+				label = d > 2 ? "check with timing" : d < -2 ? "gain" : "neutral"
+			}
+			printf "| %s | %s | %s | %s | %s |\n", c, b, h, change, label
+		}
+		exit failed
+	}' "$work/counts" "$work/base.cases" "$work/head.cases"

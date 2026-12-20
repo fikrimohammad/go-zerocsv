@@ -383,12 +383,16 @@ func bench(size int, f func() int) func(b *testing.B) {
 	}
 }
 
-// BenchmarkCompare runs every case as a standard benchmark.
+// BenchmarkCompare runs every case as a standard benchmark. It builds the data
+// of a case only if -bench selects the case.
 func BenchmarkCompare(b *testing.B) {
 	for _, c := range append(readCases(), writeCases(io.Discard)...) {
-		w := c.build()
-		b.Run(c.name+"/stdlib", bench(w.size, w.stdlib))
-		b.Run(c.name+"/zerocsv", bench(w.size, w.zerocsv))
+		c := c
+		b.Run(c.name, func(b *testing.B) {
+			w := c.build()
+			b.Run("stdlib", bench(w.size, w.stdlib))
+			b.Run("zerocsv", bench(w.size, w.zerocsv))
+		})
 	}
 }
 
