@@ -58,6 +58,23 @@ jobs:
       - name: Test
         run: go test -race -count=1 ./...
 
+  compiler-report:
+    name: Compiler report
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.5' # scripts/compiler-report.txt records this version
+          cache: true
+      - name: Compare with scripts/compiler-report.txt
+        run: |
+          scripts/compiler-report.sh
+          if ! git diff --exit-code scripts/compiler-report.txt; then
+            echo "::error::Compiler decisions changed. Run scripts/compiler-report.sh with Go 1.26.5 and commit scripts/compiler-report.txt."
+            exit 1
+          fi
+
   fuzz:
     name: Fuzz
     runs-on: ubuntu-latest
