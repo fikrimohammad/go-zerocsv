@@ -59,7 +59,8 @@ func (rec Record) IsFirst() bool {
 }
 
 // Error returns the error that Read returned with the record (for example
-// ErrFieldCount), or nil.
+// ErrFieldCount in a *csv.ParseError), or nil. Like the record, it is valid
+// until the next call to Read.
 func (rec Record) Error() error {
 	return rec.err
 }

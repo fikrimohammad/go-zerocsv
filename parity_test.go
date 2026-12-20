@@ -1,4 +1,4 @@
-// The test tables in this file are copied from the Go project
+// The test tables and parityPositions in this file are copied from the Go project
 // (src/encoding/csv/reader_test.go and writer_test.go) and adapted to this
 // package. They are covered by the following license:
 //
@@ -44,9 +44,59 @@ import (
 	"unicode/utf8"
 )
 
-// parityMarkers strips the position markers that the encoding/csv tables embed
-// in their inputs. This package does not report positions.
-var parityMarkers = strings.NewReplacer("§", "", "¶", "", "∑", "")
+// parityPositions returns the expected position of every field in text, the
+// position of the error of each record that has one, and text without the
+// markers. A field starts at each '§', records are separated by '¶', and an
+// error is at '∑'. Positions are line and column, both counted from 1.
+func parityPositions(text string) (fields [][][2]int, errs map[int][2]int, input string) {
+	buf := make([]byte, 0, len(text))
+	errs = make(map[int][2]int)
+	line, col := 1, 1
+	rec := 0
+	for len(text) > 0 {
+		r, size := utf8.DecodeRuneInString(text)
+		switch r {
+		case '\n':
+			line++
+			col = 1
+			buf = append(buf, '\n')
+		case '§':
+			if len(fields) == 0 {
+				fields = append(fields, [][2]int{})
+			}
+			fields[len(fields)-1] = append(fields[len(fields)-1], [2]int{line, col})
+		case '¶':
+			fields = append(fields, [][2]int{})
+			rec++
+		case '∑':
+			errs[rec] = [2]int{line, col}
+		default:
+			buf = append(buf, text[:size]...)
+			col += size
+		}
+		text = text[size:]
+	}
+	return fields, errs, string(buf)
+}
+
+func TestParityPositions(t *testing.T) {
+	tests := []struct {
+		text   string
+		fields [][][2]int
+		errs   map[int][2]int
+		input  string
+	}{
+		{"§a,§b\n¶§c,§d\n", [][][2]int{{{1, 1}, {1, 3}}, {{2, 1}, {2, 3}}}, map[int][2]int{}, "a,b\nc,d\n"},
+		{"§a,§b\n¶§c,§x∑\"y\n", [][][2]int{{{1, 1}, {1, 3}}, {{2, 1}, {2, 3}}}, map[int][2]int{1: {2, 4}}, "a,b\nc,x\"y\n"},
+		{"§\"x\ny\",§z\n", [][][2]int{{{1, 1}, {2, 4}}}, map[int][2]int{}, "\"x\ny\",z\n"},
+	}
+	for _, tt := range tests {
+		fields, errs, input := parityPositions(tt.text)
+		if !reflect.DeepEqual(fields, tt.fields) || !reflect.DeepEqual(errs, tt.errs) || input != tt.input {
+			t.Errorf("parityPositions(%q) = %v, %v, %q; want %v, %v, %q", tt.text, fields, errs, input, tt.fields, tt.errs, tt.input)
+		}
+	}
+}
 
 type parityReadTest struct {
 	Name   string
@@ -431,10 +481,8 @@ field"`,
 // skipReason reports why this package cannot run tt, or "" if it can.
 func (tt *parityReadTest) skipReason() string {
 	switch {
-	case tt.Comment != 0:
-		return "comment lines are not supported"
-	case tt.TrimLeadingSpace:
-		return "trimming leading space is not supported"
+	case tt.Comment >= utf8.RuneSelf:
+		return "comment characters longer than one byte are not supported"
 	case tt.Comma >= utf8.RuneSelf:
 		return "delimiters longer than one byte are not supported"
 	}
@@ -475,15 +523,27 @@ func testParityRead(t *testing.T, tt *parityReadTest, source string, wrap func(i
 	if tt.LazyQuotes {
 		opts = append(opts, WithLazyQuotes())
 	}
+	if tt.Comment != 0 {
+		opts = append(opts, WithComment(byte(tt.Comment)))
+	}
+	if tt.TrimLeadingSpace {
+		opts = append(opts, WithTrimLeadingSpace())
+	}
 
-	input := parityMarkers.Replace(tt.Input)
+	positions, errPositions, input := parityPositions(tt.Input)
 
 	// The table ends at the first quote error. What follows it is compared
 	// with encoding/csv itself. An invalid delimiter has nothing after it.
-	if tt.Comma == 0 || validDelim(byte(tt.Comma)) {
+	comma := tt.Comma
+	if comma == 0 {
+		comma = ','
+	}
+	if validDelim(byte(comma)) && (tt.Comment == 0 || validDelim(byte(tt.Comment)) && tt.Comment != comma) {
 		std := csv.NewReader(strings.NewReader(input))
 		std.FieldsPerRecord = fields
 		std.LazyQuotes = tt.LazyQuotes
+		std.Comment = tt.Comment
+		std.TrimLeadingSpace = tt.TrimLeadingSpace
 		if tt.Comma != 0 {
 			std.Comma = tt.Comma
 		}
@@ -504,6 +564,20 @@ func testParityRead(t *testing.T, tt *parityReadTest, source string, wrap func(i
 		if !errors.Is(err, want) {
 			t.Fatalf("%s: record %d: got err %v, want %v", source, i, err, want)
 		}
+		if errors.Is(err, ErrBareQuote) || errors.Is(err, ErrQuote) || errors.Is(err, ErrFieldCount) {
+			var pe *csv.ParseError
+			if !errors.As(err, &pe) {
+				t.Fatalf("%s: record %d: got err %v, want a *csv.ParseError", source, i, err)
+			}
+			pos, ok := errPositions[i]
+			if !ok || i >= len(positions) || len(positions[i]) == 0 {
+				t.Fatalf("%s: record %d: the table has no position for the error", source, i)
+			}
+			if pe.StartLine != positions[i][0][0] || pe.Line != pos[0] || pe.Column != pos[1] {
+				t.Errorf("%s: record %d: got error at %d:%d (start line %d), want %d:%d (start line %d)",
+					source, i, pe.Line, pe.Column, pe.StartLine, pos[0], pos[1], positions[i][0][0])
+			}
+		}
 		if err != nil && !errors.Is(err, ErrFieldCount) {
 			if i < len(tt.Output) {
 				t.Fatalf("%s: got %d records, want %d", source, i, len(tt.Output))
@@ -512,6 +586,16 @@ func testParityRead(t *testing.T, tt *parityReadTest, source string, wrap func(i
 		}
 		if got := rec.Strings(); !reflect.DeepEqual(got, tt.Output[i]) {
 			t.Errorf("%s: record %d: got %q, want %q", source, i, got, tt.Output[i])
+		}
+		if i < len(positions) && len(positions[i]) > 0 {
+			if len(positions[i]) != rec.Len() {
+				t.Fatalf("%s: record %d: the table has %d positions for %d fields", source, i, len(positions[i]), rec.Len())
+			}
+			for j, want := range positions[i] {
+				if line, col := r.FieldPos(j); line != want[0] || col != want[1] {
+					t.Errorf("%s: record %d, field %d: got %d:%d, want %d:%d", source, i, j, line, col, want[0], want[1])
+				}
+			}
 		}
 	}
 }
@@ -554,25 +638,8 @@ var parityWriteTests = []struct {
 	{Input: [][]string{{"foo"}}, Comma: '"', Error: ErrInvalidDelim},
 }
 
-// parityCRLFDifferences lists the fields for which WithCRLF intentionally
-// differs from encoding/csv, with this package's output. encoding/csv rewrites
-// "\n" inside a field as "\r\n" and deletes a lone "\r"; this package writes
-// field contents unchanged.
-var parityCRLFDifferences = map[string]string{
-	"abc\ndef": "\"abc\ndef\"\r\n",
-	"abc\rdef": "\"abc\rdef\"\r\n",
-}
-
 func TestParityWriter(t *testing.T) {
-	differences := 0
 	for i, tt := range parityWriteTests {
-		want := tt.Output
-		if tt.UseCRLF {
-			if out, ok := parityCRLFDifferences[tt.Input[0][0]]; ok {
-				want = out
-				differences++
-			}
-		}
 		var opts []Option
 		if tt.UseCRLF {
 			opts = append(opts, WithCRLF())
@@ -590,11 +657,8 @@ func TestParityWriter(t *testing.T) {
 		if err := NewWriter(&buf, opts...).WriteAll(rows); !errors.Is(err, tt.Error) {
 			t.Errorf("#%d: got err %v, want %v", i, err, tt.Error)
 		}
-		if got := buf.String(); got != want {
-			t.Errorf("#%d: got %q, want %q", i, got, want)
+		if got := buf.String(); got != tt.Output {
+			t.Errorf("#%d: got %q, want %q", i, got, tt.Output)
 		}
-	}
-	if differences != len(parityCRLFDifferences) {
-		t.Errorf("used %d intentional differences, want %d", differences, len(parityCRLFDifferences))
 	}
 }

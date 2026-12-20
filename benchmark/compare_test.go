@@ -41,6 +41,9 @@ type input struct {
 	lazy bool   // read with lazy quotes; not written
 	bad  bool   // has malformed or blank rows; not written
 	once bool   // not repeated
+
+	comment byte // read with this comment character; not written
+	trim    bool // read with leading space trimmed; not written
 }
 
 // realisticRow has text, numbers, a quoted field, a date, a bool and an empty
@@ -83,6 +86,9 @@ var inputs = []input{
 	{name: "lazy_quotes", rows: repeatField(`5" pipe`, 10), lazy: true},
 	{name: "bad_rows", rows: "a,b\"c,d\ngood,row,x\n", bad: true},
 	{name: "blank_lines", rows: "a,b,c\n\n\n", bad: true},
+	{name: "comments", rows: "# exported 2026-12-17\n" + realisticRow, comment: '#'},
+	{name: "trim_space", rows: "10293, Jane Doe, jane.doe@example.com, \"Jl. Sudirman 12, Jakarta\", 2026-12-17T10:11:12Z,\t199.50, true, \n", trim: true},
+	{name: "crlf_line_breaks", rows: strings.ReplaceAll(repeatField("\"line one\nline two\nline three\"", 5), "\n", "\r\n"), crlf: true},
 }
 
 // text returns at least 256 KB of rows, and at least 8 repetitions.
@@ -103,7 +109,53 @@ func readCases() []compareCase {
 		in := in
 		cases = append(cases, compareCase{"read/" + in.name, func() work { return readWork(in) }})
 	}
-	return append(cases, compareCase{"read/ReadAll", readAllWork}, compareCase{"read/typed_values", scanWork})
+	return append(cases, compareCase{"read/ReadAll", readAllWork}, compareCase{"read/typed_values", scanWork},
+		compareCase{"read/field_positions", fieldPosWork})
+}
+
+// positionSink keeps the field positions read by fieldPosWork.
+var positionSink int
+
+// fieldPosWork reads realistic rows with a quoted line break and gets the
+// position of every field.
+func fieldPosWork() work {
+	data := []byte(strings.Repeat(realisticRow+"7,\"two\nlines\",x\n", 2500))
+	return work{
+		size: len(data),
+		stdlib: func() int {
+			r := csv.NewReader(bytes.NewReader(data))
+			r.ReuseRecord, r.FieldsPerRecord = true, -1
+			n := 0
+			for {
+				record, err := r.Read()
+				if err == io.EOF {
+					return n
+				}
+				check(err)
+				for i := range record {
+					line, column := r.FieldPos(i)
+					positionSink += line + column
+				}
+				n++
+			}
+		},
+		zerocsv: func() int {
+			r := zerocsv.NewReader(bytes.NewReader(data), zerocsv.WithFieldsPerRecord(-1))
+			n := 0
+			for {
+				record, err := r.Read()
+				if err == io.EOF {
+					return n
+				}
+				check(err)
+				for i := 0; i < record.Len(); i++ {
+					line, column := r.FieldPos(i)
+					positionSink += line + column
+				}
+				n++
+			}
+		},
+	}
 }
 
 func readWork(in input) work {
@@ -113,6 +165,7 @@ func readWork(in input) work {
 		stdlib: func() int {
 			r := csv.NewReader(bytes.NewReader(data))
 			r.ReuseRecord, r.LazyQuotes, r.FieldsPerRecord = true, in.lazy, -1
+			r.Comment, r.TrimLeadingSpace = rune(in.comment), in.trim
 			n := 0
 			for {
 				_, err := r.Read()
@@ -125,9 +178,15 @@ func readWork(in input) work {
 			}
 		},
 		zerocsv: func() int {
-			opts := []zerocsv.Option{zerocsv.WithFieldsPerRecord(-1)}
+			opts := append(make([]zerocsv.Option, 0, 4), zerocsv.WithFieldsPerRecord(-1))
 			if in.lazy {
 				opts = append(opts, zerocsv.WithLazyQuotes())
+			}
+			if in.comment != 0 {
+				opts = append(opts, zerocsv.WithComment(in.comment))
+			}
+			if in.trim {
+				opts = append(opts, zerocsv.WithTrimLeadingSpace())
 			}
 			r := zerocsv.NewReader(bytes.NewReader(data), opts...)
 			n := 0
@@ -216,7 +275,7 @@ func scanWork() work {
 func writeCases(out io.Writer) []compareCase {
 	var cases []compareCase
 	for _, in := range inputs {
-		if in.lazy || in.bad {
+		if in.lazy || in.bad || in.comment != 0 || in.trim {
 			continue
 		}
 		in := in

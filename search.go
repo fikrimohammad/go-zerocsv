@@ -44,6 +44,23 @@ func firstMatch(mask uint64) int {
 	return bits.TrailingZeros64(mask) / 8
 }
 
+// controlBytes returns a word with the highest bit set in the lowest byte of x
+// that is below 0x0e, if there is one. Bytes after it can be marked too.
+func controlBytes(x uint64) uint64 {
+	return (x - repeatByte(0x0e)) &^ x &^ lowBits
+}
+
+// lowBytes returns a word with the highest bit set in each byte of x that is
+// below 0x0e, and every other bit clear.
+func lowBytes(x uint64) uint64 {
+	return ^((x&lowBits + repeatByte(0x80-0x0e)) | x | lowBits)
+}
+
+// countMarks returns the number of bytes marked in a result of zeroBytes.
+func countMarks(mask uint64) int {
+	return int((mask >> 7) * 0x0101010101010101 >> 56)
+}
+
 // loadString returns the eight bytes of s that start at i.
 func loadString(s string, i int) uint64 {
 	_ = s[i+7]
@@ -133,8 +150,26 @@ func unescape(b []byte, i int) []byte {
 	src, dst := i, i
 	for src+wordSize <= len(b) {
 		w := binary.LittleEndian.Uint64(b[src:])
-		if zeroBytes(w^returns) != 0 {
-			src, dst = unescapeBytes(b, src, dst, src+wordSize)
+		if r := zeroBytes(w ^ returns); r != 0 {
+			if zeroBytes(w^quotes) != 0 {
+				src, dst = unescapeBytes(b, src, dst, src+wordSize)
+				continue
+			}
+			// Remove each '\r' that comes before a '\n', the highest first.
+			crlf := r & (zeroBytes(w^repeatByte('\n')) >> 8)
+			if r>>63 != 0 && src+wordSize < len(b) && b[src+wordSize] == '\n' {
+				crlf |= 1 << 63
+			}
+			kept := wordSize
+			for ; crlf != 0; crlf &^= 1 << (63 - bits.LeadingZeros64(crlf)) {
+				n := (63 - bits.LeadingZeros64(crlf)) / 8
+				before := uint64(1)<<(8*uint(n)) - 1
+				w = w&before | w>>8&^before
+				kept--
+			}
+			src += wordSize
+			binary.LittleEndian.PutUint64(b[dst:], w)
+			dst += kept
 			continue
 		}
 		kept := wordSize // number of bytes in w that belong to the value

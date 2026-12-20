@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/iotest"
 	"unsafe"
 )
 
@@ -99,16 +100,18 @@ func TestWriteBasic(t *testing.T) {
 }
 
 func TestWriteEmptyRecord(t *testing.T) {
-	var buf bytes.Buffer
-	w := NewWriter(&buf)
-	if err := w.Write(); err != ErrEmptyRecord {
-		t.Fatalf("Write() error = %v, want %v", err, ErrEmptyRecord)
-	}
-	if err := w.Flush(); err != nil {
-		t.Fatalf("Flush: %v", err)
-	}
-	if got, want := buf.String(), ""; got != want {
-		t.Fatalf("got %q, want %q", got, want)
+	for _, opts := range [][]Option{nil, {WithCRLF()}} {
+		var buf bytes.Buffer
+		w := NewWriter(&buf, opts...)
+		if err := w.Write(); err != ErrEmptyRecord {
+			t.Fatalf("%d options: Write() error = %v, want %v", len(opts), err, ErrEmptyRecord)
+		}
+		if err := w.Flush(); err != nil {
+			t.Fatalf("%d options: Flush: %v", len(opts), err)
+		}
+		if got, want := buf.String(), ""; got != want {
+			t.Fatalf("%d options: got %q, want %q", len(opts), got, want)
+		}
 	}
 }
 
@@ -322,6 +325,87 @@ func TestWriteCRLF(t *testing.T) {
 	}
 	if got, want := buf.String(), "a,b\r\n"; got != want {
 		t.Fatalf("got %q, want %q", got, want)
+	}
+}
+
+func TestWriteCRLFLineBreaks(t *testing.T) {
+	tests := []struct {
+		field string
+		crlf  bool
+		want  string
+	}{
+		{"abc\ndef", true, "\"abc\r\ndef\"\r\n"},
+		{"abc\rdef", true, "\"abcdef\"\r\n"},
+		{"abc\r\ndef", true, "\"abc\r\ndef\"\r\n"},
+		{"abc\rdef", false, "\"abc\rdef\"\n"},
+	}
+	for _, tt := range tests {
+		var opts []Option
+		if tt.crlf {
+			opts = append(opts, WithCRLF())
+		}
+		for _, col := range []Column{ColumnString(tt.field), ColumnBytes([]byte(tt.field)), ColumnValuer(testFieldValuer{tt.field})} {
+			var buf bytes.Buffer
+			w := NewWriter(&buf, opts...)
+			if err := w.Write(col); err != nil {
+				t.Fatalf("Write(%q): %v", tt.field, err)
+			}
+			if err := w.Flush(); err != nil {
+				t.Fatalf("Flush: %v", err)
+			}
+			if got := buf.String(); got != tt.want {
+				t.Errorf("CRLF %v, column kind %d, field %q: got %q, want %q", tt.crlf, col.Kind(), tt.field, got, tt.want)
+			}
+		}
+	}
+}
+
+func TestWriteCRLFLargeField(t *testing.T) {
+	field := strings.Repeat(strings.Repeat("x", 99)+"\n", 1000)
+	var want bytes.Buffer
+	std := csv.NewWriter(&want)
+	std.UseCRLF = true
+	if err := std.Write([]string{"a", field, "b"}); err != nil {
+		t.Fatal(err)
+	}
+	std.Flush()
+	for _, out := range []func(*bytes.Buffer) io.Writer{
+		func(b *bytes.Buffer) io.Writer { return b },
+		func(b *bytes.Buffer) io.Writer { return iotest.TruncateWriter(b, 1<<30) },
+	} {
+		var got bytes.Buffer
+		w := NewWriter(out(&got), WithCRLF())
+		if err := w.Write(ColumnString("a"), ColumnString(field), ColumnString("b")); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		if got.String() != want.String() {
+			t.Fatalf("output differs from encoding/csv with UseCRLF: %d bytes, want %d", got.Len(), want.Len())
+		}
+	}
+}
+
+func TestWriteCRLFSizeLimit(t *testing.T) {
+	var buf bytes.Buffer
+	w := NewWriter(&buf, WithCRLF(), WithMaxBufferSize(7))
+	if err := w.Write(ColumnString("a\nb")); !errors.Is(err, ErrRecordTooLarge) {
+		t.Fatalf("Write error = %v, want ErrRecordTooLarge", err)
+	}
+	if err := w.Flush(); !errors.Is(err, ErrRecordTooLarge) {
+		t.Fatalf("Flush error = %v, want ErrRecordTooLarge", err)
+	}
+	if buf.Len() != 0 {
+		t.Fatalf("wrote %q, want nothing", buf.String())
+	}
+	buf.Reset()
+	w = NewWriter(&buf, WithCRLF(), WithMaxBufferSize(8))
+	if err := w.Write(ColumnString("a\nb")); err != nil {
+		t.Fatalf("Write with a limit of 8: %v", err)
+	}
+	if err := w.Flush(); err != nil || buf.String() != "\"a\r\nb\"\r\n" {
+		t.Fatalf("got %q, %v; want \"a\r\nb\"\r\n", buf.String(), err)
 	}
 }
 
@@ -583,20 +667,27 @@ func TestFirstWriteZeroAllocs(t *testing.T) {
 }
 
 // FuzzWriterConformance verifies that writing arbitrary string fields produces
-// byte-identical output to encoding/csv.
+// byte-identical output to encoding/csv, with and without CRLF, including
+// buffers smaller than a field.
 func FuzzWriterConformance(f *testing.F) {
-	f.Add("", "", "")
-	f.Add("a,b", `"q"`, "multi\nline")
-	f.Add(" leading", "trailing ", `\.`)
-	f.Add("tab\tvalue", "üñïçø∂é", "日本語")
+	f.Add("", "", "", false, uint8(255))
+	f.Add("a,b", `"q"`, "multi\nline", false, uint8(255))
+	f.Add(" leading", "trailing ", `\.`, false, uint8(255))
+	f.Add("tab\tvalue", "üñïçø∂é", "日本語", false, uint8(255))
+	f.Add("a\r\nb", "c\rd", "\"e\nf\"", true, uint8(3))
 
-	f.Fuzz(func(t *testing.T, a, b, c string) {
+	f.Fuzz(func(t *testing.T, a, b, c string, crlf bool, bufSize uint8) {
 		rec := []string{a, b, c}
 		cols := []Column{ColumnString(a), ColumnString(b), ColumnString(c)}
 
 		var ours, std bytes.Buffer
-		wo := NewWriter(&ours)
+		opts := []Option{WithBufferSize(1 + int(bufSize))}
+		if crlf {
+			opts = append(opts, WithCRLF())
+		}
+		wo := NewWriter(&ours, opts...)
 		ws := csv.NewWriter(&std)
+		ws.UseCRLF = crlf
 
 		if err := wo.Write(cols...); err != nil {
 			t.Fatalf("zerocsv Write: %v", err)
@@ -615,106 +706,56 @@ func FuzzWriterConformance(f *testing.F) {
 	})
 }
 
-func TestWriteFieldsPerRecordExact(t *testing.T) {
-	var buf bytes.Buffer
-	w := NewWriter(&buf, WithFieldsPerRecord(2))
-	if err := w.Write(ColumnString("a"), ColumnString("b")); err != nil {
-		t.Fatalf("Write(0): %v", err)
+// TestWriteFieldsPerRecord checks the field count in every mode. A
+// mismatched record is still written, and no case reports an error through
+// Error.
+func TestWriteFieldsPerRecord(t *testing.T) {
+	type write struct {
+		fields []string // nil writes an empty record
+		err    error
 	}
-	if err := w.Write(ColumnString("c"), ColumnString("d")); err != nil {
-		t.Fatalf("Write(1): %v", err)
+	tests := []struct {
+		name   string
+		opts   []Option
+		writes []write
+		want   string
+	}{
+		{"exact", []Option{WithFieldsPerRecord(2)},
+			[]write{{[]string{"a", "b"}, nil}, {[]string{"c", "d"}, nil}}, "a,b\nc,d\n"},
+		{"mismatch continues", []Option{WithFieldsPerRecord(3)},
+			[]write{{[]string{"a", "b"}, ErrFieldCount}, {[]string{"x", "y", "z"}, nil}}, "a,b\nx,y,z\n"},
+		{"auto by default", nil,
+			[]write{{[]string{"a", "b", "c"}, nil}, {[]string{"1", "2"}, ErrFieldCount}}, "a,b,c\n1,2\n"},
+		{"auto with 0", []Option{WithFieldsPerRecord(0)},
+			[]write{{[]string{"a", "b", "c"}, nil}, {[]string{"1", "2"}, ErrFieldCount}}, "a,b,c\n1,2\n"},
+		{"disabled", []Option{WithFieldsPerRecord(-1)},
+			[]write{{[]string{"a", "b", "c"}, nil}, {[]string{"1"}, nil}, {[]string{"x", "y"}, nil}}, "a,b,c\n1\nx,y\n"},
+		{"empty record does not set the count", []Option{WithFieldsPerRecord(2)},
+			[]write{{nil, ErrEmptyRecord}, {[]string{"a", "b"}, nil}, {[]string{"x"}, ErrFieldCount}}, "a,b\nx\n"},
+		{"with CRLF and a delimiter", []Option{WithFieldsPerRecord(2), WithCRLF(), WithDelimiter(';')},
+			[]write{{[]string{"a", "b"}, nil}, {[]string{"c", "d;e", "f"}, ErrFieldCount}}, "a;b\r\nc;\"d;e\";f\r\n"},
 	}
-	if err := w.Flush(); err != nil {
-		t.Fatalf("Flush: %v", err)
-	}
-	if got, want := buf.String(), "a,b\nc,d\n"; got != want {
-		t.Fatalf("got %q, want %q", got, want)
-	}
-}
-
-func TestWriteFieldsPerRecordMismatch(t *testing.T) {
-	var buf bytes.Buffer
-	w := NewWriter(&buf, WithFieldsPerRecord(3))
-
-	// The mismatched record is still written, and writing continues.
-	if err := w.Write(ColumnString("a"), ColumnString("b")); !errors.Is(err, ErrFieldCount) {
-		t.Fatalf("Write(0) error = %v, want ErrFieldCount", err)
-	}
-	if err := w.Write(ColumnString("x"), ColumnString("y"), ColumnString("z")); err != nil {
-		t.Fatalf("Write(1): %v", err)
-	}
-	if err := w.Flush(); err != nil {
-		t.Fatalf("Flush: %v", err)
-	}
-	if got, want := buf.String(), "a,b\nx,y,z\n"; got != want {
-		t.Fatalf("got %q, want %q", got, want)
-	}
-	// Error() stays nil after ErrFieldCount.
-	if err := w.Error(); err != nil {
-		t.Fatalf("Error() = %v after ErrFieldCount, want nil", err)
-	}
-}
-
-func TestWriteFieldsPerRecordAutoDetect(t *testing.T) {
-	// The default (0) and an explicit WithFieldsPerRecord(0) both learn the
-	// field count from the first written record and enforce it from then on.
-	for _, opts := range [][]Option{nil, {WithFieldsPerRecord(0)}} {
+	for _, tt := range tests {
 		var buf bytes.Buffer
-		w := NewWriter(&buf, opts...)
-		if err := w.Write(ColumnString("a"), ColumnString("b"), ColumnString("c")); err != nil {
-			t.Fatalf("Write(0): %v", err)
-		}
-		if err := w.Write(ColumnString("1"), ColumnString("2")); !errors.Is(err, ErrFieldCount) {
-			t.Fatalf("Write(1) error = %v, want ErrFieldCount", err)
+		w := NewWriter(&buf, tt.opts...)
+		for i, wr := range tt.writes {
+			var cols []Column
+			for _, f := range wr.fields {
+				cols = append(cols, ColumnString(f))
+			}
+			if err := w.Write(cols...); !errors.Is(err, wr.err) || (wr.err == nil && err != nil) {
+				t.Fatalf("%s: Write(%d) error = %v, want %v", tt.name, i, err, wr.err)
+			}
+			if err := w.Error(); err != nil {
+				t.Fatalf("%s: Error() = %v after Write(%d), want nil", tt.name, err, i)
+			}
 		}
 		if err := w.Flush(); err != nil {
-			t.Fatalf("Flush: %v", err)
+			t.Fatalf("%s: Flush: %v", tt.name, err)
 		}
-		if got, want := buf.String(), "a,b,c\n1,2\n"; got != want {
-			t.Fatalf("got %q, want %q", got, want)
+		if got := buf.String(); got != tt.want {
+			t.Errorf("%s: got %q, want %q", tt.name, got, tt.want)
 		}
-	}
-}
-
-func TestWriteFieldsPerRecordDisabled(t *testing.T) {
-	var buf bytes.Buffer
-	w := NewWriter(&buf, WithFieldsPerRecord(-1))
-	if err := w.Write(ColumnString("a"), ColumnString("b"), ColumnString("c")); err != nil {
-		t.Fatalf("Write(0): %v", err)
-	}
-	if err := w.Write(ColumnString("1")); err != nil {
-		t.Fatalf("Write(1): %v", err)
-	}
-	if err := w.Write(ColumnString("x"), ColumnString("y")); err != nil {
-		t.Fatalf("Write(2): %v", err)
-	}
-	if err := w.Flush(); err != nil {
-		t.Fatalf("Flush: %v", err)
-	}
-	if got, want := buf.String(), "a,b,c\n1\nx,y\n"; got != want {
-		t.Fatalf("got %q, want %q", got, want)
-	}
-}
-
-func TestWriteFieldsPerRecordEmptyRecord(t *testing.T) {
-	var buf bytes.Buffer
-	w := NewWriter(&buf, WithFieldsPerRecord(2))
-
-	// An empty record is still ErrEmptyRecord, and does not set the count.
-	if err := w.Write(); err != ErrEmptyRecord {
-		t.Fatalf("Write() error = %v, want ErrEmptyRecord", err)
-	}
-	if err := w.Write(ColumnString("a"), ColumnString("b")); err != nil {
-		t.Fatalf("Write(1): %v", err)
-	}
-	if err := w.Write(ColumnString("x")); !errors.Is(err, ErrFieldCount) {
-		t.Fatalf("Write(2) error = %v, want ErrFieldCount", err)
-	}
-	if err := w.Flush(); err != nil {
-		t.Fatalf("Flush: %v", err)
-	}
-	if got, want := buf.String(), "a,b\nx\n"; got != want {
-		t.Fatalf("got %q, want %q", got, want)
 	}
 }
 
@@ -739,47 +780,21 @@ func TestWriteAllFieldsPerRecord(t *testing.T) {
 }
 
 func TestWriterFieldsPerRecordAccessor(t *testing.T) {
-	// Auto-detect: 0 before any record is written, then the learned count.
-	w := NewWriter(io.Discard)
-	if got := w.FieldsPerRecord(); got != 0 {
-		t.Fatalf("FieldsPerRecord() before write = %d, want 0", got)
+	tests := []struct {
+		opts          []Option
+		before, after int
+	}{
+		{nil, 0, 2}, // learned from the first record
+		{[]Option{WithFieldsPerRecord(5)}, 5, 5},
+		{[]Option{WithFieldsPerRecord(-1)}, -1, -1},
 	}
-	if err := w.Write(ColumnString("a"), ColumnString("b")); err != nil {
-		t.Fatalf("Write: %v", err)
-	}
-	if got := w.FieldsPerRecord(); got != 2 {
-		t.Fatalf("FieldsPerRecord() after write = %d, want 2", got)
-	}
-
-	// Explicit positive count is reported as configured.
-	w = NewWriter(io.Discard, WithFieldsPerRecord(5))
-	if got := w.FieldsPerRecord(); got != 5 {
-		t.Fatalf("FieldsPerRecord() = %d, want 5", got)
-	}
-
-	// Disabled mode stays negative.
-	w = NewWriter(io.Discard, WithFieldsPerRecord(-1))
-	if got := w.FieldsPerRecord(); got != -1 {
-		t.Fatalf("FieldsPerRecord() = %d, want -1", got)
-	}
-}
-
-func TestWriteFieldsPerRecordCombinedOptions(t *testing.T) {
-	var buf bytes.Buffer
-	w := NewWriter(&buf, WithFieldsPerRecord(2), WithCRLF(), WithDelimiter(';'))
-
-	if err := w.Write(ColumnString("a"), ColumnString("b")); err != nil {
-		t.Fatalf("Write(0): %v", err)
-	}
-	if err := w.Write(ColumnString("c"), ColumnString("d;e"), ColumnString("f")); !errors.Is(err, ErrFieldCount) {
-		t.Fatalf("Write(1) error = %v, want ErrFieldCount", err)
-	}
-	if err := w.Flush(); err != nil {
-		t.Fatalf("Flush: %v", err)
-	}
-	// CRLF endings, ';' delimiter, and the mismatched record still written.
-	if got, want := buf.String(), "a;b\r\nc;\"d;e\";f\r\n"; got != want {
-		t.Fatalf("got %q, want %q", got, want)
+	for _, tt := range tests {
+		w := NewWriter(io.Discard, tt.opts...)
+		before := w.FieldsPerRecord()
+		_ = w.Write(ColumnString("a"), ColumnString("b"))
+		if after := w.FieldsPerRecord(); before != tt.before || after != tt.after {
+			t.Errorf("%v: FieldsPerRecord() = %d before and %d after the write, want %d and %d", tt.opts, before, after, tt.before, tt.after)
+		}
 	}
 }
 
@@ -979,9 +994,14 @@ func TestWriteTypedColumnsParity(t *testing.T) {
 		}
 		for n := 0; n < 100; n++ {
 			cols, text := typedColumns(rng)
+			crlf := n%2 == 1
+			opts := []Option{WithDelimiter(delim)}
+			if crlf {
+				opts = append(opts, WithCRLF())
+			}
 
 			var got, want bytes.Buffer
-			w := NewWriter(&got, WithDelimiter(delim), WithMaxBufferSize(1<<20))
+			w := NewWriter(&got, append(opts, WithMaxBufferSize(1<<20))...)
 			if err := w.Write(cols...); err != nil {
 				t.Fatalf("delimiter %q: Write() = %v", delim, err)
 			}
@@ -990,6 +1010,7 @@ func TestWriteTypedColumnsParity(t *testing.T) {
 			}
 			std := csv.NewWriter(&want)
 			std.Comma = rune(delim)
+			std.UseCRLF = crlf
 			if err := std.Write(text); err != nil {
 				t.Fatal(err)
 			}
@@ -1000,10 +1021,10 @@ func TestWriteTypedColumnsParity(t *testing.T) {
 
 			// The limit applies to the exact size of the record.
 			size := got.Len()
-			if err := NewWriter(io.Discard, WithDelimiter(delim), WithMaxBufferSize(size)).Write(cols...); err != nil {
+			if err := NewWriter(io.Discard, append(opts, WithMaxBufferSize(size))...).Write(cols...); err != nil {
 				t.Fatalf("delimiter %q, limit %d: Write() = %v for %q", delim, size, err, got.String())
 			}
-			if err := NewWriter(io.Discard, WithDelimiter(delim), WithMaxBufferSize(size-1)).Write(cols...); err != ErrRecordTooLarge {
+			if err := NewWriter(io.Discard, append(opts, WithMaxBufferSize(size-1))...).Write(cols...); err != ErrRecordTooLarge {
 				t.Fatalf("delimiter %q, limit %d: Write() = %v, want %v for %q", delim, size-1, err, ErrRecordTooLarge, got.String())
 			}
 		}
@@ -1022,8 +1043,13 @@ func TestWriteManyRecordsParity(t *testing.T) {
 		if round%2 == 1 {
 			out = buffered
 		}
-		w := NewWriter(out, WithBufferSize(1+rng.Intn(3000)/(1+round%7)), WithFieldsPerRecord(-1))
+		opts := []Option{WithBufferSize(1 + rng.Intn(3000)/(1+round%7)), WithFieldsPerRecord(-1)}
+		if round%3 == 2 {
+			opts = append(opts, WithCRLF())
+		}
+		w := NewWriter(out, opts...)
 		std := csv.NewWriter(&want)
+		std.UseCRLF = round%3 == 2
 		for n := 0; n < 300; n++ {
 			fields := make([]string, 1+rng.Intn(12))
 			cols := make([]Column, len(fields))
@@ -1086,7 +1112,11 @@ func TestWriteFailedValuerWritesNothing(t *testing.T) {
 	// A first field longer than the buffer does not change the result.
 	for _, first := range []string{"half", strings.Repeat("x", 10000)} {
 		for _, shared := range []bool{false, true} {
-			for _, opts := range [][]Option{nil, {WithMaxBufferSize(1 << 20)}} {
+			for _, mode := range []struct {
+				opts []Option
+				want string
+			}{{nil, "ok,1\n"}, {[]Option{WithMaxBufferSize(1 << 20)}, "ok,1\n"}, {[]Option{WithCRLF()}, "ok,1\r\n"}} {
+				opts := mode.opts
 				var buf bytes.Buffer
 				var out io.Writer = &buf
 				bw := bufio.NewWriter(&buf)
@@ -1106,7 +1136,7 @@ func TestWriteFailedValuerWritesNothing(t *testing.T) {
 				if err := bw.Flush(); err != nil {
 					t.Fatal(err)
 				}
-				if got, want := buf.String(), "ok,1\n"; got != want {
+				if got, want := buf.String(), mode.want; got != want {
 					t.Errorf("%d bytes, shared %v, %d options: got %.40q, want %q", len(first), shared, len(opts), got, want)
 				}
 			}
@@ -1258,12 +1288,12 @@ func TestWriteRandomParity(t *testing.T) {
 	tokens := []string{
 		"", "a", "abc", "with,comma", `quo"te`, "line\nbreak", "\r", " lead", `\.`, "日本",
 		strings.Repeat("x", 300), strings.Repeat(`ab"`, 200), strings.Repeat("y", 5000),
-		strings.Repeat("z,", 3000), `"` + strings.Repeat(`""`, 700),
+		strings.Repeat("z,", 3000), `"` + strings.Repeat(`""`, 700), "a\r\nb", "\n\r\n\r",
+		strings.Repeat("ab\ncd\r\"", 700),
 	}
 	bufSizes := []int{1, 2, 7, 16, 64, 300, 4096}
 	rng := rand.New(rand.NewSource(3))
 	for i := 0; i < 3000; i++ {
-		// WithCRLF writes line breaks in fields unchanged, unlike encoding/csv.
 		crlf := rng.Intn(4) == 0
 		var rows [][]Column
 		var recs [][]string
@@ -1272,9 +1302,6 @@ func TestWriteRandomParity(t *testing.T) {
 			var rec []string
 			for f := rng.Intn(6); f >= 0; f-- {
 				text := tokens[rng.Intn(len(tokens))]
-				if crlf && strings.ContainsAny(text, "\r\n") {
-					text = "crlf"
-				}
 				switch rng.Intn(8) {
 				case 0:
 					row = append(row, ColumnValuer(testFieldValuer{text}))
@@ -1387,5 +1414,46 @@ func TestFlushKeepsGrownBuffer(t *testing.T) {
 	write()
 	if got := testing.AllocsPerRun(100, write); got != 0 {
 		t.Errorf("Write and Flush allocated %v times per run, want 0", got)
+	}
+}
+
+// TestWriteCRLFRecordGrows writes records whose line breaks, converted at the
+// end of the record, need more room than the buffer has left.
+func TestWriteCRLFRecordGrows(t *testing.T) {
+	record := []string{"\n\n\n\n", "x\n\n\n", "\n\r\n\n"}
+	var want bytes.Buffer
+	std := csv.NewWriter(&want)
+	std.UseCRLF = true
+	if err := std.Write(record); err != nil {
+		t.Fatal(err)
+	}
+	std.Flush()
+	cols := make([]Column, len(record))
+	for i, f := range record {
+		cols[i] = ColumnString(f)
+	}
+	for size := 1; size <= 48; size++ {
+		for limit := 0; limit <= want.Len(); limit++ {
+			opts := []Option{WithCRLF(), WithBufferSize(size)}
+			if limit > 0 {
+				opts = append(opts, WithMaxBufferSize(limit))
+			}
+			var got bytes.Buffer
+			w := NewWriter(&got, opts...)
+			err := w.Write(cols...)
+			if err == nil {
+				err = w.Flush()
+			}
+			switch {
+			case errors.Is(err, ErrRecordTooLarge):
+				if limit == 0 || limit >= want.Len() {
+					t.Errorf("buffer %d, limit %d: ErrRecordTooLarge for a record of %d bytes", size, limit, want.Len())
+				}
+			case err != nil:
+				t.Errorf("buffer %d, limit %d: %v", size, limit, err)
+			case got.String() != want.String():
+				t.Errorf("buffer %d, limit %d: got %q, want %q", size, limit, got.String(), want.String())
+			}
+		}
 	}
 }
