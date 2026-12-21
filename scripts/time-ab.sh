@@ -9,13 +9,15 @@
 #   page break       the positions changed in opposite ways
 #   unclear          only one position changed
 #   no change        neither position changed
-# "more" in the memory column: allocs/op is higher at the head, or B/op is
-# significantly higher by more than 64 bytes. Allocations made once during
-# setup are spread over the iterations and vary B/op by tens of bytes.
+# "more" in the memory column: allocs/op is significantly higher at the head by
+# 2 or more, or B/op by more than 1% and 1 KB. Both are averages over the
+# iterations: allocs/op is rounded, and testing's own allocations vary B/op by
+# hundreds of bytes in short runs.
 #
 # Usage:
 #   scripts/time-ab.sh [-gate] BASE_DIR HEAD_DIR ROUNDS [FILTER]
 #   scripts/time-ab.sh [-gate] -verdicts ASIS_CSV HALF_CSV
+# BENCHTIME sets -test.benchtime of each run; the default is 200ms.
 # FILTER selects cases as KIND/NAME, one regular expression per part, such as
 # 'write/quoted_.*'. The default is '.*/.*'.
 # -verdicts prints the table from saved `benchstat -format csv` outputs.
@@ -40,8 +42,8 @@ verdicts() {
 			sub(/^Compare\//, "", name); sub(/\/zerocsv(-[0-9]+)?$/, "", name)
 			if (!(name in seen)) { seen[name] = 1; order[++n] = name }
 			if (unit == "sec/op") delta[name, pos] = $6
-			if (unit == "allocs/op" && $4 + 0 > $2 + 0) more[name] = 1
-			if (unit == "B/op" && $6 ~ /^\+/ && $4 - $2 > 64) more[name] = 1
+			if (unit == "allocs/op" && $6 ~ /^\+/ && $4 - $2 >= 2) more[name] = 1
+			if (unit == "B/op" && $6 ~ /^\+/ && $4 > $2 * 1.01 && $4 - $2 > 1024) more[name] = 1
 		}
 		function num(d) { gsub(/[%+]/, "", d); return d == "~" ? 0 : d + 0 }
 		END {
@@ -95,7 +97,7 @@ for r in $(seq "$rounds"); do
 	for id in $(printf '%s\n' "${!bin[@]}" | shuf); do
 		read -r exe dir <<<"${bin[$id]}"
 		(cd "$dir" && "$exe" -test.run '^$' -test.bench "^BenchmarkCompare/$filter/zerocsv\$" \
-			-test.benchtime 200ms -test.count 1 -test.benchmem) >>"$work/$id.txt"
+			-test.benchtime "${BENCHTIME:-200ms}" -test.count 1 -test.benchmem) >>"$work/$id.txt"
 	done
 done
 
