@@ -7,6 +7,10 @@ on:
         description: Number of rounds for each case
         type: number
         default: 10
+      against:
+        description: Release tag to compare with (empty for the latest tag)
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -15,7 +19,7 @@ jobs:
   compare:
     name: Compare with encoding/csv (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
@@ -32,6 +36,8 @@ jobs:
           cache: true
       - name: Test
         run: go test -count=1 ./...
+      - name: Make the copy shifted by half a cache line
+        run: scripts/half-page.sh . ../half
       - name: Compare
         shell: bash # fails the step if go test fails, despite the pipe
         env:
@@ -41,8 +47,13 @@ jobs:
             go version
             lscpu | grep -E '^(Architecture|Model name):'
           } | tee results.txt
-          go test ./benchmark -run 'TestCompare$' -compare "$ROUNDS" -benchtime 200ms -timeout 0 -v |
-            grep -v -E '^ *(---|===)' | tee -a results.txt
+          for position in asis half; do
+            dir=.
+            [ "$position" = half ] && dir=../half/src
+            echo "== code position: $position" | tee -a results.txt
+            (cd "$dir" && go test ./benchmark -run 'TestCompare$' -compare "$ROUNDS" -benchtime 200ms -timeout 0 -v) |
+              grep -v -E '^ *(---|===)' | tee "$position.txt" | tee -a results.txt
+          done
       - name: Show the results in the summary
         if: always()
         run: |
@@ -51,3 +62,82 @@ jobs:
             cat results.txt
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+      - name: Check that no case is slower than encoding/csv
+        run: |
+          for position in asis half; do
+            if ! grep -q '^slower than encoding/csv: 0 of ' "$position.txt"; then
+              echo "::error::A case is slower than encoding/csv at code position $position."
+              exit 1
+            fi
+          done
+
+  timing:
+    name: Timing against the release (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26'
+          cache: true
+      - name: Check out the release
+        env:
+          AGAINST: ${{ inputs.against }}
+        run: git worktree add ../base "${AGAINST:-$(git describe --tags --abbrev=0)}"
+      - name: Install benchstat
+        run: go install golang.org/x/perf/cmd/benchstat@latest
+      - name: Time the release and this version at two code positions
+        shell: bash # fails the step if the gate fails, despite the pipe
+        env:
+          ROUNDS: ${{ inputs.rounds }}
+        run: |
+          {
+            echo "## Timing against $(git -C ../base describe --tags) (${{ matrix.arch }})"
+            echo
+            lscpu | grep -E '^(Architecture|Model name):' | sed 's/^/    /'
+            echo
+            scripts/time-ab.sh -gate ../base . "$ROUNDS"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+  instructions:
+    name: Instruction counts against the release (amd64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26'
+          cache: true
+      - name: Check out the release
+        env:
+          AGAINST: ${{ inputs.against }}
+        run: git worktree add ../base "${AGAINST:-$(git describe --tags --abbrev=0)}"
+      - name: Install valgrind
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y valgrind
+          valgrind --version
+      - name: Count instructions per operation
+        shell: bash # fails the step if a case cannot be measured, despite the pipe
+        run: |
+          {
+            echo "## Instructions per operation against $(git -C ../base describe --tags)"
+            echo
+            echo 'Compare each "check with timing" case with its timing verdict.'
+            echo
+            scripts/instr-ab.sh ../base .
+          } | tee -a "$GITHUB_STEP_SUMMARY"

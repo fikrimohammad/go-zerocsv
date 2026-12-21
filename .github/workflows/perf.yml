@@ -1,0 +1,84 @@
+name: Performance
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, labeled]
+    paths:
+      - '**.go'
+      - 'go.mod'
+      - 'scripts/**'
+      - '.github/workflows/perf.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  instructions:
+    name: Instruction counts (amd64)
+    if: github.event.action != 'labeled'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26'
+          cache: true
+      - name: Check out the merge base
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: git worktree add ../base "$(git merge-base "origin/$BASE_REF" HEAD)"
+      - name: Install valgrind
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y valgrind
+          valgrind --version
+      - name: Count instructions per operation
+        shell: bash # fails the step if the script fails, despite the pipe
+        run: |
+          {
+            echo '## Instructions per operation: merge base vs head'
+            echo
+            scripts/instr-ab.sh ../base .
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+  timing:
+    name: Timing at two code positions (${{ matrix.arch }})
+    if: github.event.action == 'labeled' && github.event.label.name == 'timing'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26'
+          cache: true
+      - name: Check out the merge base
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: git worktree add ../base "$(git merge-base "origin/$BASE_REF" HEAD)"
+      - name: Install benchstat
+        run: go install golang.org/x/perf/cmd/benchstat@latest
+      - name: Time base and head at two code positions
+        shell: bash # fails the step if the script fails, despite the pipe
+        run: |
+          {
+            echo '## Timing at two code positions: merge base vs head (${{ matrix.arch }})'
+            echo
+            lscpu | grep -E '^(Architecture|Model name):' | sed 's/^/    /'
+            echo
+            BENCHTIME=20ms scripts/time-ab.sh ../base . 12
+          } | tee -a "$GITHUB_STEP_SUMMARY"
